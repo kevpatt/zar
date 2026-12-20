@@ -1,6 +1,6 @@
 # The zar archive format
 
-Version 0.6.0 (draft)
+Version 0.7.0 (draft)
 
 A zar archive is a sequence of **blocks** behind a fixed **zar header**.
 Every block is self-describing and independently checksummed, and every
@@ -8,7 +8,9 @@ piece of file content lives in its own block (except the holes of sparse
 files, which need none), so any file — or any chunk of a file — can be read
 and decompressed without touching the rest of the archive. Optionally, the
 index holds a cryptographic hash of every block it refers to, and a
-signature over the root covers the whole archive (§5.6, §6.7).
+signature over the root covers the whole archive (§5.6, §6.7). A signed
+archive's publisher may allow copies that leave parts of it out and still
+carry its signature (§5.7).
 
 ## 1. Conventions
 
@@ -134,6 +136,7 @@ block records its own offset, a recovery tool scanning a damaged archive at
 | `0x0006` | TRAILER      | §5                                                 |
 | `0x0007` | ARCHIVE_ZSTD | one zstd frame decompressing to a whole archive (§5.5) |
 | `0x0008` | SIGNATURE    | a signed statement naming the root index (§5.6)    |
+| `0x0009` | THIN         | what a thin archive keeps and leaves out (§5.7)    |
 | `0x8000`–`0xFFFF` | —   | reserved for private/experimental use              |
 
 Every zstd frame in a zar archive:
@@ -141,6 +144,10 @@ Every zstd frame in a zar archive:
 - must include the content size in its frame header (except in an
   ARCHIVE_ZSTD block, whose writer may not know it in advance), and
 - should omit zstd's own content checksum, which `payload_crc` makes redundant.
+
+A writer should store a chunk as DATA_RAW rather than let compression make
+it longer. A block's payload is then never longer than its chunk, which
+gives a reader that has only the index a bound on where the block ends.
 
 A reader must ignore blocks that nothing references, including ones with
 unknown types.
@@ -150,7 +157,8 @@ unknown types.
 The root index can be referenced from two places: `index_offset` in the zar
 header, and a **trailer** at the end of the archive. The **root** they
 reference is usually the root index itself, but it may instead be an
-ARCHIVE_ZSTD block (§5.5) or a SIGNATURE block naming the root index (§5.6).
+ARCHIVE_ZSTD block (§5.5), a SIGNATURE block naming the root index (§5.6), or
+a THIN block naming a SIGNATURE block (§5.7).
 
 ### 5.1 Trailer
 
@@ -191,6 +199,8 @@ one that finds a zar header at the start of the file uses that archive.
 - A copy of the root index alone does not protect sub-indexes (§6.6). A
   writer that wants full redundancy duplicates every sub-index block as
   well, and points each copy of the root at its own set.
+- In a thin archive, both references must point to the same THIN block
+  (§5.7).
 
 ### 5.3 Appending
 
@@ -201,7 +211,9 @@ the new index. Superseded blocks, including the old trailer, become
 unreferenced data. An appended archive has a new root, so a signed archive
 must be signed again (§5.6). A head index (§5.4) no longer matches the new
 root, so the header must not point at it, and the archive can't be read
-from a stream until it is rewritten. As always, the new trailer should end
+from a stream until it is rewritten. The new index is never a thin one
+(§5.7): appending to a thin archive, a writer lists only what is present,
+at its physical offsets. As always, the new trailer should end
 the archive at a multiple of `A` (§2.1).
 
 ### 5.4 Head index and streaming
@@ -236,7 +248,7 @@ writer should therefore store the inner archive's data and index
 uncompressed, and use this form only for archives small enough that the
 price doesn't matter.
 
-- The inner archive must not itself be solid.
+- The inner archive must not itself be solid, or thin (§5.7).
 - The outer archive's `index_offset` should point to the ARCHIVE_ZSTD block,
   and it should directly follow the zar header, so the archive can be read
   from a stream (§5.4) with no further structure.
@@ -251,7 +263,9 @@ price doesn't matter.
 A signature covers the whole archive by signing the root index's hash. The
 index holds the hash of every block it refers to (§6.7), sub-indexes
 included, so verification runs down the tree, one block at a time, each
-checked before it is decompressed or otherwise used.
+checked before it is decompressed or otherwise used. A thin copy may lack
+directories that the signed index itself says may be left out, and nothing
+else (§5.7).
 
 **A signed archive's root is a SIGNATURE block.** The zar header's
 `index_offset` and the trailer point at it, as they would at an ARCHIVE_ZSTD
@@ -347,7 +361,128 @@ for one channel isn't accepted on another.
 Copying blocks elsewhere, as an archive editor does, keeps every block hash
 valid, since a block's hash doesn't depend on its offset. Only the
 signature is lost, because the copy has a new root, which must be signed
-again.
+again. A thin archive avoids that by keeping the old root, and saying where
+its blocks went.
+
+### 5.7 Thin archives
+
+A **thin archive** is a copy of a signed archive, its **source**, without
+some of the source's directories. It keeps the source's SIGNATURE block and
+root index byte for byte, so it verifies with the publisher's key and needs
+no new signature. For example, a package holding builds for several machines
+can be reduced to the builds one machine needs.
+
+**Only what the publisher allows may be left out.** The signed index marks,
+with the DROPPABLE field (§6.5), each directory that a thin copy may leave
+out, always whole. Everything else must be there. A signed archive with no
+such marks can't be thinned.
+
+**A thin archive's root is a THIN block.** The zar header's `index_offset`
+and the trailer point at it, and it names the SIGNATURE block, which names
+the root index. Readers that don't know the type reject the archive. Its
+payload is a version byte, then fields encoded as index fields are (§6.1):
+
+```
+u8 version = 1
+field*
+```
+
+| Tag    | Name    | Value                                                  |          |
+|-------:|---------|--------------------------------------------------------|----------|
+| `0x01` | ROOT    | i64: the SIGNATURE block, a **physical** offset         | required |
+| `0x02` | MAP     | n × (i64 logical_start, i64 physical_start, u64 length) | required |
+| `0x03` | DROPPED | one or more × (varint length, path): what was left out | required |
+
+Each tag may appear at most once. Unknown tags are skipped.
+
+**Two offset spaces.** The index can't be changed, so its offsets are still
+the source's:
+
+- **Logical** offsets are those the signed structures hold: the SIGNATURE
+  block's `ROOT`, and every `CHUNKS`, `DICT`, and `SUBINDEX` offset. They are
+  relative to the source's base.
+- **Physical** offsets say where blocks are in the thin archive, relative to
+  its own base (§2.2): the zar header's `index_offset`, the trailer's, the
+  THIN block's `ROOT`, and the `offset` in every block header.
+
+MAP turns one into the other. Each of its ranges is a run of the source's
+bytes that the thin archive kept, and a logical offset `L` is **mapped** if
+some range has `logical_start <= L < logical_start + length`. It is then at
+physical offset `physical_start + (L - logical_start)`. A logical offset of
+-1 in `CHUNKS` is a hole, as ever, and is not looked up.
+
+Readers must reject a THIN block that breaks any of these rules:
+
+- `ROOT` references a SIGNATURE block. A thin archive can't be solid, and
+  a THIN block can't name another.
+- MAP's length is a multiple of 24. Its ranges are in order of
+  `logical_start`, don't overlap, logically or physically, and aren't empty.
+  Neither `logical_start + length` nor `physical_start + length` overflows an
+  i64, and each range's physical bytes lie within the archive, after the zar
+  header. (Either start may be negative, for blocks before a base.)
+- DROPPED holds at least one path. Each obeys §7's rules, but need not be
+  UTF-8, since a directory's path may be raw. They are sorted by their
+  bytes, without repeats, and none is below another.
+
+A block's header and payload must lie within one range. One that begins in a
+range and runs past its end is damage.
+
+**What is absent.** DROPPED lists directories by path, from the archive's
+root. An entry is **absent** if its path is listed or is below one that is,
+whichever index holds the entry. Every other entry is present. Readers must
+go by DROPPED, never by which blocks are missing: a dropped directory may
+share blocks with what was kept (§6.5), and links, empty files, and
+directories have no blocks. Sub-indexes of absent directories may be missing,
+and readers don't follow them.
+
+**Checks on opening.** Before using anything in a thin archive, a reader
+must check that:
+
+1. the THIN block obeys the rules above, and the root index is mapped and
+   matches the SIGNATURE block's `ROOT_HASH`;
+2. every path in DROPPED is that of a DIR entry marked DROPPABLE. If several
+   entries have the path, the one that wins (§6.6) decides;
+3. for every present entry, even one that a later entry replaces, the
+   `SUBINDEX`, the `DICT`, and every `CHUNKS` offset other than a hole's are
+   mapped.
+
+An archive that fails check 2 or 3 is not a valid thin copy, and readers
+must reject all of it, not just the entries at fault. The checks need only
+the indexes, and show that what is present is mapped, not that it is
+undamaged: as always, that is known when each block is read and checked
+against its hash.
+
+**The THIN block isn't signed, and needn't be.** Every block found through
+MAP is checked against a hash the publisher signed, so a false MAP can only
+make reading fail. DROPPED can claim only what the signed marks allow. This
+rests on the signature, so it holds only if a reader verifies it, with a key
+it accepts (§5.6).
+
+**Using thin archives.** Asked for an absent path, a reader should say that
+this copy doesn't have it, rather than that the archive is damaged or never
+had it. Since verifying a thin archive doesn't mean having everything that
+was signed, a reader must let its caller know that the archive is thin, and
+which directories it lacks. Whoever makes a thin copy chooses among the marked
+directories, so a publisher should mark only those that can be missed, and
+an application that prefers one of several should notice if that one was left
+out.
+
+**Writing one.** A writer:
+
+- copies each block it keeps with its header's `offset` changed to the new,
+  physical one, and `header_crc` to match. Neither is hashed (§6.7);
+- uses the source's alignment, and makes `physical_start - logical_start` a
+  multiple of `A` in every range, so that every payload stays aligned (§2.1);
+- should put the THIN block, the SIGNATURE block, the root index, and any
+  sub-indexes and dictionaries before the base, and the data blocks after it
+  in order of their logical offsets, so that the archive can be read from a
+  stream (§5.4);
+- keeps one SIGNATURE block and the copy of the root index it names, if the
+  source has two (§5.6).
+
+A thin archive can be thinned again, and thin copies of one source combined.
+One that would lack nothing is written as an ordinary signed archive instead,
+with each block at its logical offset and no THIN block.
 
 ## 6. Index
 
@@ -418,6 +553,7 @@ followed by digests (§6.7).
 | `0x09` | CHUNK_HASHES  | `u8 alg` + digest × n | FILE, HARDLINK    |
 | `0x0A` | DICT_HASH     | `u8 alg` + digest   | FILE, HARDLINK      |
 | `0x0B` | SUBINDEX_HASH | `u8 alg` + digest   | DIR                 |
+| `0x0D` | DROPPABLE     | u8: 1               | DIR                 |
 | `0x10` | MODE          | u16                 | all                 |
 | `0x11` | UID           | u32 / u64           | all                 |
 | `0x12` | GID           | u32 / u64           | all                 |
@@ -473,6 +609,11 @@ Each tag may appear at most once per entry.
   too.
 - **SUBINDEX_HASH** — the block hash of the INDEX block `SUBINDEX`
   references, so a signature on the root covers every sub-index below it.
+- **DROPPABLE** — a thin copy of this archive (§5.7) may leave out this
+  directory, with everything below it, as a whole. A directory below it may
+  be marked too, and left out on its own. Any other value, or the field on an
+  entry of another type, allows nothing. It means nothing in an archive that
+  isn't thin, and isn't an attribute of the directory to extract.
 - **MODE** — permission bits (`07777`). The file type is given by
   `entry_type`, never by `MODE`.
 - **UID/GID, UNAME/GNAME** — ownership. Either form, both, or neither may be
@@ -578,6 +719,9 @@ is promised, and a minor version may add things older readers must reject.
 
 Changes in recent versions:
 
+- **0.7.0** — thin archives: the THIN block (§5.7), which as a root older
+  readers reject, and the DROPPABLE field (§6.5), which older readers skip.
+  Also, a writer should not store a chunk in more bytes than it has (§4.2).
 - **0.6.0, later** — a writer should end an archive at a multiple of `A`
   (§2.1) and always write a trailer, so archives concatenated end to end
   stay aligned and can be found from the end (§5.1). Nothing changes for

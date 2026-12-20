@@ -763,6 +763,7 @@ FORMAT.md              the archive format specification
 LICENSE.txt            BSD 3-Clause
 PROPOSAL-signing.md    the design of hashes and signatures, and how it differs
                        from what was built
+PROPOSAL-thin.md       the design of thin archives (not implemented yet)
 TODO.md                planned work
 cmake/build_info.cmake records the git revision and build time
 cmake/crypto.cmake     builds the bundled BLAKE3 and Monocypher, or finds
