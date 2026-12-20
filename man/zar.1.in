@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-3-Clause
 .\" Copyright (C) 2026 Kevin H. Patterson
-.Dd November 14, 2026
+.Dd December 19, 2026
 .Dt ZAR 1
 .Os zar @PROJECT_VERSION@
 .Sh NAME
@@ -154,6 +154,15 @@ Store timestamps to the nanosecond, not just the second.
 .It Fl \-all-times
 Store access, change, and (where the system records it) birth times as
 well as modification times.
+.It Fl \-mtime Ns = Ns Ar seconds
+Store this modification time, in seconds since the epoch, for everything,
+instead of each file's own, so that archiving the same files again gives
+the same archive.
+Can't be combined with
+.Fl \-all-times .
+A signed archive also holds the time of signing; set
+.Ev SOURCE_DATE_EPOCH
+to fix that.
 .It Fl \-names Ns = Ns Ar mode
 What to do with file names that aren't valid UTF-8:
 .Cm raw
@@ -234,6 +243,22 @@ one it has already seen.
 With
 .Fl \-sign :
 what the archive is, such as the name of a release channel, to sign.
+.It Fl \-slices Ns = Ns Ar glob
+Let thin copies of the archive leave out each directory whose name matches
+the shell pattern
+.Ar glob ,
+such as
+.Ql arch_* ,
+at any depth, and still carry its signature; see
+.Sx THIN COPIES .
+A matching directory inside another doesn't count.
+What only one such directory uses is stored in one piece, so that a thin copy
+can be downloaded in a few ranges.
+May be given more than once.
+Implies
+.Fl \-head-index ,
+and can't be combined with
+.Fl \-solid .
 .It Fl \-keygen Ns = Ns Ar keyfile
 Make a new Ed25519 key pair and write the secret key to
 .Ar keyfile ,
@@ -314,6 +339,21 @@ or
 .Ql zar-ed25519-public
 and 64 hexadecimal digits.
 A secret key must be readable only by its owner.
+.Sh THIN COPIES
+A signed archive may hold alternatives of which each reader needs only one,
+such as builds of a program for several machines.
+.Nm rezar Fl \-thin
+makes a copy without some of them, which still verifies against the
+publisher's key, but only if the publisher allowed it with
+.Fl \-slices :
+only whole directories that
+.Fl \-slices
+matched can be missing from a copy that verifies.
+.Pp
+Whoever supplies a thin copy chooses which of them it has, so use
+.Fl \-slices
+only for directories whose absence does no harm.
+An archive made without it can't be thinned and keep its signature.
 .Sh ENVIRONMENT
 .Bl -tag -width Ds
 .It Ev SOURCE_DATE_EPOCH
@@ -369,6 +409,12 @@ Make a key pair, and sign a release with it:
 .Dl $ zar --keygen=release.key
 .Dl $ zar --sign=release.key --sequence=42 --name=stable app
 .Dl $ unzar --verify=release.key.pub app.zar
+.Pp
+Sign a release with builds for several machines, in directories such as
+.Pa app/arch_RV64 ,
+then make a copy for just one:
+.Dl $ zar --sign=release.key --slices='arch_*' app
+.Dl $ rezar --thin=arch_RV64 -o app-rv64.zar app.zar
 .Sh SEE ALSO
 .Xr rezar 1 ,
 .Xr unzar 1 ,

@@ -10,10 +10,7 @@ maps native libraries straight out of an APK).
    gives each file a single page-aligned block, but zstd still compresses it
    if that helps. To `mmap` a library, it must be stored as-is: add
    something like `--store='*.so'` (or by extension).
-2. **Reproducible builds.** An option to set every stored timestamp to a fixed
-   value (like `SOURCE_DATE_EPOCH`), so packages are byte-for-byte
-   reproducible. Entries are already sorted.
-3. **Manifest convention.** Name, version, entry point, permissions: keep this
+2. **Manifest convention.** Name, version, entry point, permissions: keep this
    as an ordinary file inside the bundle, by convention, rather than in the
    format.
 
@@ -31,6 +28,16 @@ BLAKE3 block hashes and Ed25519 signatures are done (`--hash`, `--sign`,
   depend on where the block lives, so this needs no format change.
 - **Rollback protection** is the application's job, but unzar could help:
   an option to require a SEQUENCE above a given number, or a NAME.
+
+## Thin copies
+
+Done (`--slices`, `--thin`, `--merge-thin`, `--plan`; FORMAT.md §5.7). Left
+from PROPOSAL-thin.md:
+
+- **Hira-V's own readers** (its kernel, `libunzar`, `zar.lib`) need to learn
+  thin archives: §7 of the proposal lists what.
+- **Planning from a thin copy.** `--plan` takes only a full archive, so a
+  thin copy on a server can be thinned further only by fetching all of it.
 
 ## Mounting
 

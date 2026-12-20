@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-3-Clause
 .\" Copyright (C) 2026 Kevin H. Patterson
-.Dd November 14, 2026
+.Dd December 19, 2026
 .Dt UNZAR 1
 .Os zar @PROJECT_VERSION@
 .Sh NAME
@@ -150,6 +150,15 @@ Without this option, a signed archive is read as any other, with a note that
 its signature wasn't checked.
 Either way, every block hash an archive has is checked, before the block is
 decompressed.
+.It Fl \-require-full
+Refuse a thin copy of an archive, one made by
+.Nm rezar Fl \-thin
+without some directories that its publisher allowed to be left out, before
+listing or writing anything.
+Without this option, a thin copy is read as any other archive, with a note
+that it is one, even when
+.Fl \-verify
+succeeds.
 .It Fl h , Fl \-human-readable
 Show sizes as 512, 1.0K, 31.4M, 2.0G, and so on.
 .It Fl v , Fl \-verbose
@@ -162,6 +171,7 @@ fingerprint, marked
 if it is one of the
 .Fl \-verify
 keys.
+The directories that a thin copy lacks are listed too.
 Print a summary at the end.
 .It Fl \-progress
 While working, keep a line at the bottom of the terminal showing how much
@@ -202,11 +212,16 @@ The default is
 .It 0
 Success.
 .It 1
-Finished, but some entries had problems, each reported on standard error.
+Finished, but some entries had problems, each reported on standard error,
+or a
+.Ar path
+isn't in the archive, or was left out of this thin copy.
 .It 2
 A fatal error: bad usage, an unreadable or invalid archive, existing
 targets without
 .Fl y ,
+a thin copy with
+.Fl \-require-full ,
 and so on.
 .El
 .Sh EXAMPLES

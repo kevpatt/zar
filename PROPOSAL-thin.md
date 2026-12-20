@@ -1,8 +1,21 @@
 # Proposal: thin archives that keep their signature
 
-Status: **proposal, not implemented** (2026-12-19, revised the same day after review against
-FORMAT.md and the code). Written for whoever implements it in this repository; section 0 is the
-brief, the rest is the design it implements. Section 10 says what the review changed, and why.
+Status: **implemented** in format 0.7.0 (zar 0.9.0), as specified in FORMAT.md §5.7, with these
+differences:
+
+- **Thinning that drops nothing** (§6.1) writes an ordinary signed archive, as merging back to a
+  full one does, not a copy of the source byte for byte: a second copy of the index is left out.
+- **The range source** (§6.2) is not inside `ArchiveReader`. `thin_from_ranges()` takes a function
+  that reads a range, stages the head and then the planned ranges in a sparse temporary file, and
+  reads the archive from there. So a range is checked against its hashes after it has all arrived,
+  as the thin archive is written, and not block by block on arrival.
+- **`--plan` needs a full archive with a head index,** and refuses a thin copy.
+- **`AbsentError`** comes from the library, when a block that was left out is asked for. `unzar`
+  warns about an absent path without it.
+- **`rezar --slices`** works too, marking directories when an archive is rewritten.
+
+The rest is the design as it was agreed on 2026-12-19, after review against FORMAT.md and the code.
+Section 0 is the brief given to the implementer. Section 10 says what the review changed, and why.
 
 ## 0. To the implementer
 
