@@ -22,10 +22,10 @@ namespace zar {
 //   a/d/     a directory alone: deleted only if it's empty
 //   a/d/**   a directory and everything below it
 struct EditLists {
-    std::vector<std::string> add;            // must not be in the archive yet
-    std::vector<std::string> replace;        // must be
-    std::vector<std::string> add_replace;    // either
-    std::vector<std::string> remove;         // must be
+    std::vector<std::string> add{};            // must not be in the archive yet
+    std::vector<std::string> replace{};        // must be
+    std::vector<std::string> add_replace{};    // either
+    std::vector<std::string> remove{};         // must be
 };
 
 struct EditPlan {

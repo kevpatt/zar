@@ -21,11 +21,11 @@ struct ThinChoice {
     // Lists of names, each in order of preference. Among the droppable
     // directories that share a parent, a group, each list keeps the first of
     // its names that is there; the rest are dropped. With no lists, all stay.
-    std::vector<std::vector<std::string>> keep;
+    std::vector<std::vector<std::string>> keep{};
     // Otherwise it's an error if no list names anything in a group.
     bool allow_empty = false;
     // Droppable directories to drop besides, by path.
-    std::vector<std::string> drop;
+    std::vector<std::string> drop{};
 };
 
 // The directories `choice` drops from `source`, sorted, besides those it

@@ -227,10 +227,10 @@ Bytes index_of(const std::vector<Entry>& entries)
 
 // What to do differently from a good thin copy.
 struct Wrong {
-    std::set<std::int64_t> lacking;                          // blocks to leave out
-    std::function<void(ThinBlock&)> thin;                    // change the THIN block
-    std::function<void(std::int64_t, Block&)> block;         // change blocks
-    std::function<void(Bytes&)> index;                       // change the index after signing
+    std::set<std::int64_t> lacking{};                          // blocks to leave out
+    std::function<void(ThinBlock&)> thin{};                    // change the THIN block
+    std::function<void(std::int64_t, Block&)> block{};         // change blocks
+    std::function<void(Bytes&)> index{};                       // change the index after signing
     std::uint8_t key = 1;
 };
 
