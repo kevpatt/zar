@@ -165,8 +165,9 @@ std::uint64_t position_of(std::uint64_t base, std::int64_t offset)
     return offset < 0 ? base - magnitude : base + magnitude;
 }
 
-// Keeps the last entry for each path (§6.6), in walk order.
-std::vector<Entry> last_wins(std::vector<Entry> entries)
+// Keeps the last entry for each path (§6.6), in walk order; the others go to
+// `replaced`.
+std::vector<Entry> last_wins(std::vector<Entry> entries, std::vector<Entry>& replaced)
 {
     std::map<std::string_view, std::size_t> last;
     for (std::size_t i = 0; i < entries.size(); ++i)
@@ -179,8 +180,7 @@ std::vector<Entry> last_wins(std::vector<Entry> entries)
     std::vector<Entry> out;
     out.reserve(last.size());
     for (std::size_t i = 0; i < entries.size(); ++i)
-        if (keep[i])
-            out.push_back(std::move(entries[i]));
+        (keep[i] ? out : replaced).push_back(std::move(entries[i]));
     return out;
 }
 
@@ -329,6 +329,19 @@ ArchiveReader ArchiveReader::open(const std::filesystem::path& path,
     return from_file(std::move(file), on_warning, true, size_limit);
 }
 
+ArchiveReader ArchiveReader::open_file(int fd, std::string name, std::function<void(std::string_view)> on_warning)
+{
+    auto file = std::make_unique<File>();
+    file->fd = fd;
+    file->owns_fd = false;
+    file->name = std::move(name);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0)
+        throw std::system_error(errno, std::generic_category(), file->name);
+    file->size = static_cast<std::uint64_t>(st.st_size);
+    return from_file(std::move(file), on_warning, true, {});
+}
+
 ArchiveReader ArchiveReader::from_file(std::unique_ptr<File> file,
                                        std::function<void(std::string_view)> on_warning,
                                        bool allow_solid, std::optional<std::uint64_t> size_limit)
@@ -376,7 +389,7 @@ ArchiveReader ArchiveReader::from_file(std::unique_ptr<File> file,
     if (trailer_at) {
         try {
             const auto offset = static_cast<std::int64_t>(*trailer_at) - static_cast<std::int64_t>(reader.base_);
-            const auto block = reader.block_header(offset);
+            const auto block = reader.header_at(offset);
             if (block.type != BlockType::Trailer || block.payload_size != kTrailerSize - kHeaderSize)
                 throw FormatError("malformed trailer");
             const auto payload = reader.payload(block);
@@ -392,12 +405,14 @@ ArchiveReader ArchiveReader::from_file(std::unique_ptr<File> file,
 
     for (std::size_t i = 0; i < roots.size(); ++i) {
         try {
-            if (const auto root = reader.block_header(roots[i]); root.type == BlockType::ArchiveZstd) {
+            if (const auto root = reader.header_at(roots[i]); root.type == BlockType::ArchiveZstd) {
                 if (!allow_solid)
                     throw FormatError("a solid archive can't contain another");
                 auto inner = from_file(reader.unwrap(root, size_limit), on_warning, false, size_limit);
                 inner.solid_ = true;
                 return inner;
+            } else if (!allow_solid && (root.type == BlockType::Signature || root.type == BlockType::Thin)) {
+                throw FormatError("the archive inside a solid one can't be signed or thin");
             }
             reader.load_root(roots[i]);
             break;
@@ -410,7 +425,39 @@ ArchiveReader ArchiveReader::from_file(std::unique_ptr<File> file,
     return reader;
 }
 
+// Where the block an index or a signature refers to is (§5.7).
+std::int64_t ArchiveReader::physical(std::int64_t offset) const
+{
+    if (!thin_)
+        return offset;
+    const auto* range = thin_->range_of(offset);
+    if (!range)
+        throw AbsentError(at(offset) + " isn't in this thin copy");
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(range->physical) +
+                                     (static_cast<std::uint64_t>(offset) - static_cast<std::uint64_t>(range->logical)));
+}
+
 BlockHeader ArchiveReader::block_header(std::int64_t offset) const
+{
+    const auto block = header_at(physical(offset));
+    if (thin_) {
+        const auto* range = thin_->range_of(offset);
+        const auto left = range->length - (static_cast<std::uint64_t>(offset) - static_cast<std::uint64_t>(range->logical));
+        if (left < kHeaderSize || block.payload_size > left - kHeaderSize)
+            throw FormatError(at(offset) + " runs past the end of what this thin copy kept");
+    }
+    return block;
+}
+
+Bytes ArchiveReader::signature_payload() const
+{
+    if (!signature_)
+        throw std::logic_error("signature_payload() is for signed archives");
+    return payload(header_at(signature_at_));
+}
+
+// A block header, where it says it is.
+BlockHeader ArchiveReader::header_at(std::int64_t offset) const
 {
     const auto position = position_of(base_, offset);
     HeaderBytes bytes;
@@ -459,21 +506,54 @@ Bytes ArchiveReader::index_payload(std::int64_t offset, const std::optional<Dige
 // would seem to cover the one read instead (§5.2).
 void ArchiveReader::load_root(std::int64_t offset)
 {
-    std::int64_t index = offset;
-    std::optional<Digest> hash;
-    std::optional<SignatureBlock> signature;
-    if (const auto block = block_header(offset); block.type == BlockType::Signature) {
-        signature = decode_signature(payload(block));
-        index = signature->statement.root;
-        hash = signature->statement.root_hash;
+    // From here on, offsets in what is read are translated by thin_, so it
+    // is set first, and taken back if anything fails.
+    thin_.reset();
+    try {
+        auto block = header_at(offset);
+        if (block.type == BlockType::Thin) {
+            auto thin = decode_thin(payload(block));
+            check_bounds(thin);
+            block = header_at(thin.root);
+            if (block.type != BlockType::Signature)
+                throw FormatError("thin archive's root doesn't name a signature");
+            thin_ = std::move(thin);
+        }
+
+        std::int64_t index = offset;
+        std::optional<Digest> hash;
+        std::optional<SignatureBlock> signature;
+        if (block.type == BlockType::Signature) {
+            signature = decode_signature(payload(block));
+            index = signature->statement.root;
+            hash = signature->statement.root_hash;
+        }
+        if (!has_block(index))
+            throw FormatError("thin archive lacks its root index");
+
+        std::vector<Entry> all;
+        std::set<std::int64_t> seen;
+        load_index(index, nullptr, 0, seen, all, hash);
+        if (signature)
+            check_complete(all);
+
+        std::vector<Entry> replaced, absent;
+        if (thin_) {
+            check_thin_rules(all);
+            const auto gone = std::ranges::stable_partition(all, [&](const Entry& e) { return !thin_->drops(e.path); });
+            std::vector<Entry> ignored;
+            absent = last_wins({std::make_move_iterator(gone.begin()), std::make_move_iterator(gone.end())}, ignored);
+            all.erase(gone.begin(), gone.end());
+        }
+        entries_ = last_wins(std::move(all), replaced);
+        replaced_ = std::move(replaced);
+        absent_ = std::move(absent);
+        signature_at_ = signature ? block.offset : kNoOffset;
+        signature_ = std::move(signature);
+    } catch (...) {
+        thin_.reset();
+        throw;
     }
-    std::vector<Entry> entries;
-    std::set<std::int64_t> seen;
-    load_index(index, nullptr, 0, seen, entries, hash);
-    if (signature)
-        check_complete(entries);
-    entries_ = last_wins(std::move(entries));
-    signature_ = std::move(signature);
 }
 
 // A signed archive must hash everything it refers to (§5.6), or the
@@ -492,6 +572,44 @@ void ArchiveReader::check_complete(std::span<const Entry> entries) const
             incomplete("its dictionary has no hash");
         if (e.subindex && !e.subindex_hash)
             incomplete("its sub-index has no hash");
+    }
+}
+
+// A thin archive's ranges must lie within it, after the zar header (§5.7).
+// How long a stream is isn't known, but reading past its end fails anyway.
+void ArchiveReader::check_bounds(const ThinBlock& thin) const
+{
+    for (const auto& range : thin.map) {
+        const auto start = position_of(base_, range.physical);
+        if (start < base_ - header_.base_offset + kHeaderSize ||
+            (!file_->stream && (start > file_->size || range.length > file_->size - start)))
+            throw FormatError("thin archive's map leads outside it");
+    }
+}
+
+// What a thin archive may lack (§5.7): only directories the index marks, and
+// of everything else, nothing. `all` is every entry the indexes that are
+// present hold, in walk order. (Those that may be missing are below a dropped
+// directory, and so is everything in them.)
+void ArchiveReader::check_thin_rules(std::span<const Entry> all) const
+{
+    std::map<std::string_view, const Entry*> marked;    // what has each dropped path
+    for (const auto& path : thin_->dropped)
+        marked.emplace(path, nullptr);
+    for (const auto& entry : all)
+        if (const auto it = marked.find(entry.path); it != marked.end())
+            it->second = &entry;    // the last wins
+    for (const auto& [path, entry] : marked)
+        if (!entry || entry->type != EntryType::Dir || !entry->droppable)
+            throw ThinRuleError("thinned against its signature's rules: " + std::string(path) +
+                                " was left out, which the signed index doesn't allow");
+
+    for (const auto& entry : all) {
+        if (thin_->drops(entry.path))
+            continue;
+        const auto kept = [&](std::int64_t chunk) { return chunk == kNoOffset || has_block(chunk); };
+        if (!std::ranges::all_of(entry.chunks, kept) || (entry.dict && !has_block(*entry.dict)))
+            throw ThinRuleError("thinned against its signature's rules: " + entry.path + " is incomplete");
     }
 }
 
@@ -515,6 +633,11 @@ void ArchiveReader::load_index(std::int64_t offset, const Entry* parent, std::si
         out.push_back(std::move(entry));
         if (out.back().type == EntryType::Dir && out.back().subindex) {
             const Entry dir = out.back();    // `out` may reallocate
+            if (thin_ && thin_->drops(dir.path))
+                continue;
+            if (!has_block(*dir.subindex))
+                throw ThinRuleError("thinned against its signature's rules: the index of " + dir.path +
+                                    " is missing");
             load_index(*dir.subindex, &dir, depth + 1, seen, out, dir.subindex_hash);
         }
     }
@@ -613,10 +736,11 @@ std::pair<BlockHeader, Bytes> ArchiveReader::next_block(std::int64_t offset)
 {
     if (!file_->stream)
         throw std::logic_error("next_block() is for archives read from a stream");
-    file_->skip_to(position_of(base_, offset));
+    const auto at_offset = physical(offset);
+    file_->skip_to(position_of(base_, at_offset));
     HeaderBytes header_bytes;
     file_->read_next(header_bytes);
-    const auto block = BlockHeader::decode(header_bytes, offset);
+    const auto block = BlockHeader::decode(header_bytes, at_offset);
     if (block.payload_size > kMaxChunkSize)    // the writer stores a chunk raw rather than expand it
         throw FormatError(at(offset) + " is larger than any chunk");
 

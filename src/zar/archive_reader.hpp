@@ -8,6 +8,7 @@
 #include "zar/format.hpp"
 #include "zar/index.hpp"
 #include "zar/signature.hpp"
+#include "zar/thin.hpp"
 
 #include <filesystem>
 #include <functional>
@@ -31,6 +32,9 @@ public:
     static ArchiveReader open(const std::filesystem::path& path,
                               std::function<void(std::string_view)> on_warning = {},
                               std::optional<std::uint64_t> size_limit = {});
+
+    // Opens the archive in an open file, which the caller keeps ownership of.
+    static ArchiveReader open_file(int fd, std::string name, std::function<void(std::string_view)> on_warning = {});
 
     // Reads an archive from a stream such as a pipe, which works when its
     // index is at the head (§5.4). The header and the index are read now;
@@ -57,6 +61,17 @@ public:
         return signature_ ? signature_->signed_by(keys) : std::nullopt;
     }
 
+    // The SIGNATURE block's payload, exactly as it is.
+    Bytes signature_payload() const;
+
+    // For a thin archive (§5.7), what it leaves out. Opening one checks that
+    // its signature's index allows that, and refers to nothing else that's
+    // missing; whether to trust the signature is, again, up to signed_by().
+    const std::optional<ThinBlock>& thin() const noexcept { return thin_; }
+
+    // Entries a thin archive leaves out, as far as its indexes list them.
+    const std::vector<Entry>& absent_entries() const noexcept { return absent_; }
+
     ArchiveReader(ArchiveReader&&) noexcept;
     ~ArchiveReader();
 
@@ -64,10 +79,19 @@ public:
 
     // Every entry, with sub-indexes (§6.6) merged in and their paths made
     // archive-relative. Where several entries share a path, the last wins.
+    // A thin archive's are only those present.
     const std::vector<Entry>& entries() const noexcept { return entries_; }
 
-    // Reads and validates the block header at `offset`.
+    // Present entries that lost to a later one with the same path.
+    const std::vector<Entry>& replaced_entries() const noexcept { return replaced_; }
+
+    // Reads and validates the block header at `offset`, as an entry gives it.
+    // In a thin archive that isn't where the block is now, which is what the
+    // header's own offset says. Throws AbsentError if it was left out.
     BlockHeader block_header(std::int64_t offset) const;
+
+    // Whether a block at `offset`, as an entry gives it, was kept.
+    bool has_block(std::int64_t offset) const noexcept { return !thin_ || thin_->range_of(offset); }
 
     // Reads a block's payload and verifies its CRC.
     Bytes payload(const BlockHeader& block) const;
@@ -103,8 +127,12 @@ private:
     ArchiveReader(std::unique_ptr<File> file, ArchiveHeader header, std::uint64_t base);
     void read_at(std::uint64_t position, std::span<std::uint8_t> out) const;
     Bytes index_payload(std::int64_t offset, const std::optional<Digest>& hash) const;
+    BlockHeader header_at(std::int64_t physical) const;
+    void check_bounds(const ThinBlock& thin) const;
+    std::int64_t physical(std::int64_t offset) const;
     void load_root(std::int64_t offset);
     void check_complete(std::span<const Entry> entries) const;
+    void check_thin_rules(std::span<const Entry> all) const;
     void load_index(std::int64_t offset, const Entry* parent, std::size_t depth,
                     std::set<std::int64_t>& seen, std::vector<Entry>& out,
                     const std::optional<Digest>& hash) const;
@@ -116,6 +144,10 @@ private:
     std::vector<Entry> entries_;
     bool solid_ = false;
     std::optional<SignatureBlock> signature_;
+    std::int64_t signature_at_ = kNoOffset;    // physical
+    std::optional<ThinBlock> thin_;
+    std::vector<Entry> replaced_;
+    std::vector<Entry> absent_;
 };
 
 } // namespace zar
