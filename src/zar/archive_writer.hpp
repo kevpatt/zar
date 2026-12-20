@@ -9,7 +9,9 @@
 #include "zar/output.hpp"
 
 #include <functional>
+#include <map>
 #include <optional>
+#include <span>
 
 namespace zar {
 
@@ -33,6 +35,10 @@ public:
     // can_read_back(): with head_index always, otherwise if the output allows.
     bool can_read_back() const noexcept;
     Bytes read_payload(std::int64_t offset, std::size_t size);
+
+    // With head_index, before finish(): puts the blocks written so far in this
+    // order, leaving out any it doesn't list, and returns their new offsets.
+    std::map<std::int64_t, std::int64_t> arrange(std::span<const std::int64_t> offsets);
 
     // Given the offset of a copy of the root index, the payload of a
     // SIGNATURE block that names it (§5.6).
@@ -58,6 +64,12 @@ private:
     std::uint64_t start_;     // position of the zar header in out_
     std::uint64_t origin_;    // position of the base in sink()
 };
+
+// Ends an archive with a trailer (§5.1) naming `root`, so that it ends at a
+// multiple of its alignment. `base` and `header` are the output positions of
+// the base and of the zar header.
+void write_trailer(Output& out, std::uint64_t base, std::uint64_t header, std::int64_t root,
+                   std::uint8_t align_log2);
 
 // Writes a solid archive (§5.5): a zar header, one ARCHIVE_ZSTD block whose
 // payload is `frame` (a compressed archive, with the given CRC), and a

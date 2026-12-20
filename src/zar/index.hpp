@@ -36,6 +36,8 @@ struct Entry {
     std::optional<std::string> link_target;    // SYMLINK and HARDLINK
     std::optional<std::int64_t> subindex;      // DIR
 
+    bool droppable = false;    // DIR: a thin copy may leave it out, whole (§5.7)
+
     // Block hashes (§6.7): one per chunk (a hole's is all zeros), or none.
     std::vector<Digest> chunk_hashes;
     std::optional<Digest> dict_hash;

@@ -207,6 +207,8 @@ std::optional<Command> parse(int argc, char** argv)
     if (cmd.inputs.empty())
         throw UsageError("nothing to archive");
     zar::cli::finish_signing_options(cmd.options);
+    if (!opt.slices.empty() && opt.solid_limit)
+        throw UsageError("--slices is for signed archives, and a --solid one can't be signed");
     if (cmd.many) {
         if (cmd.output.empty())
             throw UsageError("-m needs -o to name the archive");

@@ -169,6 +169,46 @@ expect 0 "rezar --verify --sign" "$rezar" --verify="$work/k1.key.pub" --sign="$w
 expect 0 "unzar --verify the re-signed" "$unzar" -t --verify="$work/k2.key.pub" "$work/resigned.zar"
 expect 2 "unzar --verify the re-signed, old key" "$unzar" -t --verify="$work/k1.key.pub" "$work/resigned.zar"
 
+# Thin copies of a signed archive.
+for slice in arch_A arch_B lib/arch_A lib/arch_B; do
+    mkdir -p "$work/app/$slice"
+    echo "code for $slice" > "$work/app/$slice/code"
+done
+echo config > "$work/app/info.cfg"
+key="$work/k1.key.pub"
+expect 0 "zar --slices" "$zar" --sign="$work/k1.key" --slices='arch_*' --mtime=1700000000 -o "$work/app.zar" "$work/app"
+touch "$work/app/info.cfg"
+expect 0 "zar --mtime" "$zar" --sign="$work/k1.key" --slices='arch_*' --mtime=1700000000 -o "$work/app2.zar" "$work/app"
+expect 2 "zar --slices with a path" "$zar" --slices=lib/arch_A -o "$work/never.zar" "$work/app"
+expect 2 "zar --slices --solid" "$zar" --slices='arch_*' --solid=1M -o "$work/never.zar" "$work/app"
+said "zar --slices --solid" "can't be signed"
+expect 2 "zar --mtime --all-times" "$zar" --mtime=1 --all-times -o "$work/never.zar" "$work/app"
+expect 0 "rezar --thin" "$rezar" --verify="$key" --thin=arch_X,arch_A -o "$work/thinA.zar" "$work/app.zar"
+expect 0 "unzar a thin copy" "$unzar" --verify="$key" -x -C "$work/thinA" "$work/thinA.zar"
+said "unzar a thin copy" 'thin copy, without 2 directories'
+[ -e "$work/thinA/app/lib/arch_A/code" ] && [ ! -e "$work/thinA/app/arch_B" ] || fail "unzar a thin copy: wrong files"
+expect 0 "unzar -lv a thin copy" "$unzar" -lv "$work/thinA.zar"
+grep -q '^not in this thin copy: app/lib/arch_B/$' "$work/out" || fail "unzar -lv a thin copy: doesn't list what's missing"
+expect 2 "unzar --require-full" "$unzar" --require-full -x -C "$work/refused" "$work/thinA.zar"
+[ ! -e "$work/refused" ] || fail "unzar --require-full: wrote something"
+expect 0 "unzar --require-full, full" "$unzar" --require-full -t "$work/app.zar"
+expect 1 "unzar what's left out" "$unzar" -t "$work/thinA.zar" app/arch_B/code
+said "unzar what's left out" 'not in this thin copy'
+expect 2 "rezar --thin, no match" "$rezar" --thin=arch_X -o "$work/never.zar" "$work/app.zar"
+said "rezar --thin, no match" 'nothing would be left'
+[ ! -e "$work/never.zar" ] || fail "rezar --thin, no match: wrote an archive"
+expect 2 "rezar --thin, not allowed" "$rezar" --thin=arch_A -o "$work/never.zar" "$work/signed.zar"
+said "rezar --thin, not allowed" "doesn't allow"
+expect 2 "rezar --thin, wrong key" "$rezar" --verify="$work/k2.key.pub" --thin=arch_A -o "$work/never.zar" "$work/app.zar"
+expect 2 "rezar --thin with an edit" "$rezar" --thin=arch_A --delete=app/info.cfg -o "$work/never.zar" "$work/app.zar"
+expect 0 "rezar --plan" "$rezar" --plan --thin=arch_A "$work/app.zar"
+grep -Eq '^[0-9]+ [0-9]+$' "$work/out" || fail "rezar --plan: printed no ranges"
+expect 0 "rezar --thin-drop" "$rezar" --thin-drop=app/arch_A -o "$work/dropA.zar" "$work/app.zar"
+expect 0 "rezar --merge-thin" "$rezar" --verify="$key" --merge-thin -o "$work/merged.zar" "$work/thinA.zar" "$work/dropA.zar"
+expect 0 "unzar the merged" "$unzar" --verify="$key" --require-full -t "$work/merged.zar"
+expect 0 "rezar edits a thin copy" "$rezar" --delete=app/info.cfg -o "$work/edited-thin.zar" "$work/thinA.zar"
+said "rezar edits a thin copy" 'is a thin copy'
+
 if [ "$failures" -ne 0 ]; then
     echo "$failures failures" >&2
     exit 1

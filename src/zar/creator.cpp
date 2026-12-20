@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -189,6 +190,8 @@ private:
     std::optional<Stored> find_duplicate(const ChunkHash& hash, ByteView chunk);
     void drain(std::size_t keep);
     void write_next();
+    void mark_slices();
+    void arrange_slices();
     void warn(const std::string& message);
 
     // Several inputs (or Latin-1 conversion) can map two files to one path;
@@ -655,7 +658,7 @@ Entry Creator::make_entry(EntryType type, const Name& name, const struct stat& s
     entry.flags = name.flags;
     entry.path = name.path;
     entry.mode = static_cast<std::uint16_t>(st.st_mode & 07777);
-    entry.mtime = timestamp(mtime_of(st));
+    entry.mtime = options_.mtime ? Timestamp{*options_.mtime, {}} : timestamp(mtime_of(st));
 
     if (options_.all_times) {
         entry.atime = timestamp(atime_of(st));
@@ -821,6 +824,83 @@ void Creator::report_written(std::uint64_t data, std::uint64_t stored)
         options_.on_written(data_written_, stored_written_);
 }
 
+// Marks the directories that options_.slices names, unless they're inside
+// one that is, or was already.
+void Creator::mark_slices()
+{
+    if (options_.slices.empty())
+        return;
+    std::vector<Entry*> dirs;
+    for (auto& entry : entries_)
+        if (entry.type == EntryType::Dir)
+            dirs.push_back(&entry);
+    std::ranges::stable_sort(dirs, path_less, [](const Entry* e) -> std::string_view { return e->path; });
+    std::string inside;    // the last slice: what's in it follows it
+    for (auto* dir : dirs) {
+        if (!inside.empty() && dir->path.starts_with(inside))
+            continue;
+        const auto name = last_component(dir->path);
+        dir->droppable = dir->droppable || std::ranges::any_of(options_.slices, [&](const std::string& glob) {
+            return ::fnmatch(glob.c_str(), name.c_str(), 0) == 0;
+        });
+        if (dir->droppable) {
+            inside = dir->path + '/';
+            ++stats_.slices;
+        }
+    }
+    if (stats_.slices == 0)
+        warn("no directory matches --slices, so nothing can be left out of thin copies");
+}
+
+// Puts together the blocks that only one slice uses, after those that are
+// common or shared, so that a copy without some slices is made of few pieces
+// of this archive.
+void Creator::arrange_slices()
+{
+    std::vector<std::string> slices;
+    for (const auto& entry : entries_)
+        if (entry.droppable)
+            slices.push_back(entry.path);
+    if (slices.empty())
+        return;
+    std::ranges::sort(slices, path_less);
+
+    // Who uses each block: the common part, several slices, or just one.
+    constexpr std::size_t kCommon = 0, kShared = 1, kFirstSlice = 2;
+    std::map<std::int64_t, std::size_t> users;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (dropped_.contains(i))
+            continue;
+        const auto& path = entries_[i].path;
+        std::size_t user = kCommon;
+        for (std::size_t at = path.size(); user == kCommon && at != std::string::npos && at > 0;) {
+            const auto dir = std::string_view(path).substr(0, at);    // path, then each directory above
+            const auto it = std::ranges::lower_bound(slices, dir, path_less);
+            if (it != slices.end() && *it == dir)
+                user = kFirstSlice + static_cast<std::size_t>(it - slices.begin());
+            at = path.rfind('/', at - 1);
+        }
+        for (const auto chunk : entries_[i].chunks) {
+            if (chunk == kNoOffset)
+                continue;
+            const auto [it, first] = users.try_emplace(chunk, user);
+            if (!first && it->second != user)
+                it->second = std::min(std::min(it->second, user), kShared);
+        }
+    }
+
+    std::vector<std::int64_t> order;
+    for (const auto& [offset, user] : users)
+        order.push_back(offset);
+    std::ranges::stable_sort(order, {}, [&](std::int64_t offset) { return users.at(offset); });
+    const auto moved = writer_->arrange(order);
+    for (std::size_t i = 0; i < entries_.size(); ++i)
+        if (!dropped_.contains(i))
+            for (auto& chunk : entries_[i].chunks)
+                if (chunk != kNoOffset)
+                    chunk = moved.at(chunk);
+}
+
 CreateStats Creator::finish()
 {
     if (pass_ == Pass::Sample)
@@ -839,6 +919,10 @@ CreateStats Creator::finish()
         entry.dict_hash = source.dict_hash;
         entry.content_crc = source.content_crc;
     }
+
+    mark_slices();
+    if (options_.head_index)
+        arrange_slices();
 
     std::vector<std::size_t> order(entries_.size());
     std::iota(order.begin(), order.end(), std::size_t{0});
@@ -1037,8 +1121,14 @@ std::optional<CreateStats> try_small(Output& out, std::span<const InputSpec> spe
 } // namespace
 
 CreateStats create_archive(Output& out, std::span<const fs::path> inputs,
-                           const CreateOptions& options)
+                           const CreateOptions& given)
 {
+    auto options = given;
+    if (!options.slices.empty()) {
+        if (options.solid_limit)
+            throw std::runtime_error("a solid archive can't be signed, so it can't have slices for thin copies");
+        options.head_index = true;
+    }
     std::vector<InputSpec> specs;    // check every name before writing anything
     for (const auto& input : inputs)
         specs.push_back(parse_input(input));
@@ -1150,6 +1240,7 @@ CreateStats rebuild_archive(Output& out, const ArchiveReader& source, std::span<
 
     // A hashed archive stays hashed.
     auto rebuilt = options;
+    rebuilt.head_index = options.head_index || !options.slices.empty();
     rebuilt.hash = options.hash || std::ranges::any_of(keep, [](const Entry& e) {
         return !e.chunk_hashes.empty() || e.dict_hash.has_value();
     });

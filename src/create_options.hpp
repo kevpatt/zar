@@ -14,6 +14,7 @@
 #include <ctime>
 #include <getopt.h>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -118,6 +119,8 @@ enum CreateOption {
     kSign,
     kSequence,
     kSignName,
+    kSlices,
+    kMtime,
 };
 
 // The tool's own options, then these: a getopt_long table. Short options:
@@ -140,6 +143,8 @@ inline std::vector<option> option_table(std::initializer_list<option> own)
         {"sign", required_argument, nullptr, kSign},
         {"sequence", required_argument, nullptr, kSequence},
         {"name", required_argument, nullptr, kSignName},
+        {"slices", required_argument, nullptr, kSlices},
+        {"mtime", required_argument, nullptr, kMtime},
         {nullptr, 0, nullptr, 0},
     });
     return table;
@@ -161,6 +166,18 @@ inline bool parse_create_option(int code, const char* arg, CreateOptions& option
     case kCompressAll: options.compress_all = true; return true;
     case kContiguous: options.contiguous_limit = parse_contiguous(arg); return true;
     case kHash: options.hash = true; return true;
+    case kSlices:
+        if (text.empty() || text.find('/') != std::string_view::npos)
+            throw UsageError("--slices takes a pattern for a directory's name, such as 'arch_*', not a path");
+        options.slices.emplace_back(text);
+        return true;
+    case kMtime: {
+        const auto seconds = parse_number(text, "time");
+        if (seconds > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            throw UsageError("--mtime is out of range");
+        options.mtime = static_cast<std::int64_t>(seconds);
+        return true;
+    }
     case kSign: options.sign.push_back(read_secret_key(text)); return true;
     case kSequence: options.sequence = parse_number(text, "sequence number"); return true;
     case kSignName:
@@ -176,6 +193,8 @@ inline bool parse_create_option(int code, const char* arg, CreateOptions& option
 // time to sign, which is now unless SOURCE_DATE_EPOCH says otherwise.
 inline void finish_signing_options(CreateOptions& options)
 {
+    if (options.mtime && options.all_times)
+        throw UsageError("--mtime fixes the time to store, and --all-times stores the others, which it can't");
     if (options.sign.empty()) {
         if (options.sequence || options.sign_name)
             throw UsageError("--sequence and --name go with --sign");
@@ -198,6 +217,9 @@ inline constexpr std::string_view kCreateOptionsHelp =
       --owner[=WHICH]    store file ownership: ids, names, or both (default)
       --nsec             store timestamps to the nanosecond
       --all-times        store access, change, and birth times too
+      --mtime=SECONDS    store this modification time (seconds since 1970)
+                         for everything, so that the same files always make
+                         the same archive
       --names=MODE       non-UTF-8 file names: raw (default), skip, latin1
       --compress-all     compress even files that are usually precompressed
       --contiguous[=SIZE]
@@ -211,6 +233,11 @@ inline constexpr std::string_view kSigningOptionsHelp =
                          verify every block (and so it can be signed later)
       --sign=KEYFILE     sign the archive with a secret key from zar
                          --keygen; may be repeated. Implies --hash.
+      --slices=GLOB      let thin copies leave out each directory whose name
+                         matches GLOB (quote it: 'arch_*'), and still carry
+                         this archive's signature; see rezar --thin. Without
+                         it they can't leave out anything. May be repeated.
+                         Implies --head-index.
       --sequence=N       with --sign: a release number to sign, so a reader
                          can refuse an archive older than one it has seen
       --name=TEXT        with --sign: what the archive is, such as a channel

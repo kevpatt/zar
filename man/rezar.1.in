@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-3-Clause
 .\" Copyright (C) 2026 Kevin H. Patterson
-.Dd November 14, 2026
+.Dd December 19, 2026
 .Dt REZAR 1
 .Os zar @PROJECT_VERSION@
 .Sh NAME
@@ -11,6 +11,16 @@
 .Op Ar options
 .Fl o Ar output
 .Ar archive
+.Nm
+.Fl \-thin Ns = Ns Ar name Ns Op , Ns Ar name ...
+.Op Fl \-verify Ns = Ns Ar pubfile
+.Fl o Ar output
+.Ar archive
+.Nm
+.Fl \-merge-thin
+.Op Fl \-verify Ns = Ns Ar pubfile
+.Fl o Ar output
+.Ar archive ...
 .Sh DESCRIPTION
 .Nm
 writes a new archive,
@@ -178,6 +188,47 @@ Show a summary of the options.
 Show the version, the archive format version, and the zstd version.
 .El
 .Pp
+These options make thin copies; see
+.Sx THIN COPIES .
+Of the others, only
+.Fl o ,
+.Fl y ,
+.Fl v ,
+and
+.Fl \-verify
+go with them.
+.Bl -tag -width Ds
+.It Fl \-thin Ns = Ns Ar name Ns Op , Ns Ar name ...
+Among the directories that may be left out and share a parent, keep the first
+.Ar name
+that is there, and leave out the rest.
+Give it more than once to keep what each list selects.
+It is an error if that would leave nothing under some parent.
+.It Fl \-thin-allow-empty
+Let
+.Fl \-thin
+leave nothing where no
+.Ar name
+matches.
+.It Fl \-thin-drop Ns = Ns Ar path
+Leave out this directory, which must be one that may be.
+May be given more than once, and with
+.Fl \-thin .
+.It Fl \-plan
+Write no archive, but print the parts of the file
+.Ar archive
+that the copy needs, besides its head, one per line: a position and a
+length, in bytes.
+The last may run past the end of the file, since the head doesn't say how
+long that is.
+.It Fl \-merge-thin
+Combine thin copies of the same signed archive:
+.Ar output
+lacks only what all of them do.
+If that is nothing, it is a full archive again, though not always the same
+bytes as the original.
+.El
+.Pp
 These options apply to the files added, as in
 .Xr zar 1 :
 .Fl l , Fl \-level ,
@@ -186,6 +237,7 @@ These options apply to the files added, as in
 .Fl \-owner ,
 .Fl \-nsec ,
 .Fl \-all-times ,
+.Fl \-mtime ,
 .Fl \-names ,
 .Fl \-compress-all ,
 and
@@ -197,6 +249,37 @@ The count for
 .Fl j
 must be attached, as in
 .Fl j4 .
+.Pp
+.Fl \-slices
+applies to the whole archive, also as in
+.Xr zar 1 ;
+what
+.Ar archive
+already lets thin copies leave out stays so.
+.Sh THIN COPIES
+An edited archive must be signed again.
+A thin copy needn't be: it keeps the signature of
+.Ar archive ,
+and
+.Nm unzar Fl \-verify
+accepts it, because all that it lacks is whole directories that the publisher
+allowed copies to leave out, with
+.Nm zar Fl \-slices .
+.Nm
+refuses to leave out anything else, and
+.Xr unzar 1
+refuses a copy that lacks anything else.
+A thin copy can be thinned further.
+Editing one gives an ordinary archive of what it has, with a note saying so.
+.Pp
+A thin copy can be made without downloading all of an archive.
+Its head is as long as the little-endian 32-bit number at byte 24 of the file
+says.
+With that much of it,
+.Fl \-plan
+prints the other ranges to fetch.
+Write the head and the ranges to a file, each at the position it came from,
+and make the thin copy from that file with the same options.
 .Sh EXIT STATUS
 .Bl -tag -width Ds -compact
 .It 0
@@ -233,6 +316,10 @@ names hold:
 .Pp
 Add a page-aligned head index to an archive, changing nothing else:
 .Dl $ rezar --align=4K --head-index -o aligned.zar proj.zar
+.Pp
+Make a copy of a signed bundle for one kind of machine, preferring the
+faster build where there is one:
+.Dl $ rezar --verify=release.key.pub --thin=arch_RV32_x-a25,arch_RV32 -o thin.zar app.zar
 .Pp
 Quote paths ending in
 .Ql /**

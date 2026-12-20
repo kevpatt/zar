@@ -21,7 +21,7 @@ project/
 $ unzar project.zar project/src/main.cpp
 ```
 
-> **Status:** development (0.8.3). All three tools work and are well
+> **Status:** development (0.9.0). All three tools work and are well
 > tested, but the [archive format](FORMAT.md) may still change before 1.0.
 
 ## Contents
@@ -39,6 +39,7 @@ $ unzar project.zar project/src/main.cpp
 - [Sparse files](#sparse-files)
 - [Streaming through pipes](#streaming-through-pipes)
 - [Hashes and signatures](#hashes-and-signatures)
+- [Thin copies](#thin-copies)
 - [Safety](#safety)
 - [The archive format](#the-archive-format)
 - [Project layout](#project-layout)
@@ -57,6 +58,10 @@ $ unzar project.zar project/src/main.cpp
   `--sign` an Ed25519 signature over them all, so `unzar --verify` can tell
   an archive is exactly what its publisher made, checking each block before
   it's decompressed, even when extracting a single file.
+- **Thin copies that stay signed.** If the publisher allows it, with
+  `--slices`, `rezar --thin` makes a copy of a signed archive without some
+  directories, such as builds for other machines, that still verifies
+  against the publisher's key. It can be downloaded in a few byte ranges.
 - **Fast.** Compression and extraction run chunk by chunk on every core.
   CRC-32C uses the CPU's CRC instructions on ARM64 and x86.
 - **Streaming.** `zar` can write to a pipe, and with `--head-index`, `unzar`
@@ -318,6 +323,7 @@ and ratio, the average rate, and how long the whole run took:
 | `--owner[=WHICH]` | store ownership: `ids`, `names`, or `both` (the default when given); omitted otherwise |
 | `--nsec` | store the sub-second part of timestamps |
 | `--all-times` | store access, status-change, and birth times as well as modification time |
+| `--mtime=SECONDS` | store this modification time (seconds since 1970) for everything, so the same files always make the same archive; not with `--all-times` |
 | `--names=MODE` | file names that aren't valid UTF-8: `raw` stores the bytes and flags the entry (default), `skip` leaves the file out, `latin1` converts from Latin-1. All three warn. |
 | `--compress-all` | compress files even if they're usually already compressed |
 | `--dedup=on\|off` | store identical chunks only once (default: on, except when writing to a pipe without `--head-index`); see [Deduplication](#deduplication) |
@@ -329,6 +335,7 @@ and ratio, the average rate, and how long the whole run took:
 | `--hash` | store each block's BLAKE3 hash; see [Hashes and signatures](#hashes-and-signatures) |
 | `--sign=KEYFILE` | sign the archive with a secret key from `--keygen` (may be repeated); implies `--hash` |
 | `--sequence=N`, `--name=TEXT` | with `--sign`: a release number, and what the archive is (a channel, say), both signed |
+| `--slices=GLOB` | let thin copies leave out each directory whose name matches GLOB, such as `'arch_*'` (may be repeated); implies `--head-index`; see [Thin copies](#thin-copies) |
 | `--keygen=KEYFILE` | make a key pair: `KEYFILE` (secret, mode 0600) and `KEYFILE.pub` |
 | `-v, --verbose` | list files as they are added, and print a summary |
 | `--progress` | show progress on the terminal: how much is done, the compression ratio, the rate, and the time left; see [Progress](#progress) |
@@ -405,10 +412,11 @@ src/sub/
 | `--hard-links` | recreate hard links with `link(2)` where their targets are extracted too; by default each is extracted as an independent copy. Falls back to a copy where the filesystem refuses. |
 | `--sparse=MODE` | sparse files: `keep` (default) leaves holes where the archive has them; `auto` also wherever a whole chunk is zeros; `never` writes every byte. See [Sparse files](#sparse-files). |
 | `--verify=PUBFILE` | require a valid signature by this public key (may be repeated, for several); see [Hashes and signatures](#hashes-and-signatures) |
+| `--require-full` | refuse a [thin copy](#thin-copies), before listing or writing anything |
 | `-j, --threads[=N]` | worker threads (default: one per CPU core) |
 | `--max-size=SIZE` | refuse to decompress more than SIZE bytes in all (e.g. `10G`); without it, the limit is the free space where the data would go |
 | `-h, --human-readable` | show sizes as `512`, `1.0K`, `31.4M`, `2.0G`, … |
-| `-v, --verbose` | add permissions and owner to the listing, and a signed archive's signature and signers before it; print a summary |
+| `-v, --verbose` | add permissions and owner to the listing, and a signed archive's signature and signers before it, with what a thin copy lacks; print a summary |
 | `--progress` | show progress on the terminal; see [Progress](#progress) |
 | `--help`, `--version` | |
 
@@ -483,15 +491,17 @@ those means decompressing them, but only the ones whose uncompressed length
 matches a new chunk's, each once. `--dedup=off` turns deduplication off.
 
 The options for new files are those of `zar`: `-l`, `-j`, `--chunk-size`,
-`--owner`, `--nsec`, `--all-times`, `--names`, `--compress-all`, and
-`--contiguous`. `--align` and `--head-index[=on|off]` apply to the whole
-archive, and `--progress` shows how far along it is. A solid archive can't be edited, since everything in it would be
-recompressed. See `rezar --help` or `man rezar` for the rest.
+`--owner`, `--nsec`, `--all-times`, `--mtime`, `--names`, `--compress-all`,
+and `--contiguous`. `--align`, `--head-index[=on|off]`, and `--slices` apply
+to the whole archive, and `--progress` shows how far along it is. A solid
+archive can't be edited, since everything in it would be recompressed. See `rezar --help` or `man rezar` for the rest.
 
 `rezar` checks the hashes of every block it copies, keeps them, and hashes
 what it adds when the archive had hashes (or with `--hash`). The result has
 a new root, so it's no longer signed unless `--sign` signs it again;
-`--verify=PUBFILE` checks the original's signature first.
+`--verify=PUBFILE` checks the original's signature first. The one change
+that keeps the signature is leaving out what the publisher allows: see
+[Thin copies](#thin-copies).
 
 ## Solid archives
 
@@ -681,6 +691,44 @@ solid archive can't be signed, since it would have to be decompressed
 before anything in it could be checked. The format is specified in
 [FORMAT.md](FORMAT.md), §5.6 and §6.7.
 
+## Thin copies
+
+```sh
+zar --sign=release.key --slices='arch_*' app                # allow leaving out app/**/arch_*
+rezar --thin=arch_RV64 -o app-rv64.zar app.zar              # a copy with just that build
+unzar --verify=release.key.pub app-rv64.zar                 # which is still signed
+rezar --merge-thin -o both.zar app-rv64.zar app-rv32.zar    # combine two copies
+```
+
+A signed archive may hold builds for several machines, of which each needs
+only one. Deleting the others would break the signature, so `rezar --thin`
+leaves the signed index as it is, and adds a block saying what was left out
+and where the rest now is. Nothing is decompressed, and no key is needed.
+
+**Only the publisher can allow this.** `--slices=GLOB` marks, in the signed
+index, the directories that copies may leave out, each as a whole. `unzar`
+rejects a copy that lacks anything else, and an archive made without
+`--slices` can't be thinned at all. Whoever supplies a thin copy chooses
+which marked directories it has, so mark only those whose absence does no
+harm.
+
+Among marked directories that share a parent, `--thin=NAME[,NAME...]` keeps
+the first NAME there is. Repeat it to keep more than one. If it would leave
+nothing under some parent, that's an error, unless `--thin-allow-empty` is
+given. `--thin-drop=PATH` leaves out one directory.
+
+`unzar` always notes that an archive is a thin copy, and `-lv` lists what it
+lacks. For scripts that need everything, `--require-full` refuses one.
+
+To download a thin copy without the rest, fetch the archive's head, whose
+length is the little-endian 32-bit number at byte 24. `rezar --thin=...
+--plan` on that much of the file prints the other ranges to fetch, as
+`POSITION LENGTH` lines (the last may run past the end of the file, which web
+servers allow). Write each to its place in the same file, then run
+`rezar --thin=... -o THIN` on it. Programs that use libzar can call
+`thin_from_ranges()` instead, with a function that reads a range. The format
+is specified in [FORMAT.md](FORMAT.md), §5.7.
+
 ## Safety
 
 `unzar` is written to be safe on untrusted archives:
@@ -763,6 +811,8 @@ FORMAT.md              the archive format specification
 LICENSE.txt            BSD 3-Clause
 PROPOSAL-signing.md    the design of hashes and signatures, and how it differs
                        from what was built
+PROPOSAL-thin.md       the design of thin archives, and how it differs from
+                       what was built
 TODO.md                planned work
 cmake/build_info.cmake records the git revision and build time
 cmake/crypto.cmake     builds the bundled BLAKE3 and Monocypher, or finds
@@ -795,7 +845,9 @@ src/
     hash.*             BLAKE3 block hashes
     signing.*          Ed25519 keys, signatures, and key files
     signature.*        SIGNATURE blocks
-    fields.hpp         tagged fields, for the index and SIGNATURE blocks
+    thin.*             THIN blocks
+    thinner.*          making, merging, and planning thin copies
+    fields.hpp         tagged fields, for the index, SIGNATURE, and THIN blocks
     names.*            UTF-8 and path rules
     policy.*           which files are already compressed
     bytes.hpp          little-endian integers and varints
@@ -837,8 +889,7 @@ it has no install rules, and its commands must not be used.
 See [TODO.md](TODO.md). The main plans:
 
 - **Application bundles** read in place by a loader: storing libraries
-  uncompressed, so their single, page-aligned blocks can be `mmap`ed, and
-  reproducible timestamps.
+  uncompressed, so their single, page-aligned blocks can be `mmap`ed.
 - **Mounting** an archive read-only with FUSE, decompressing only what's
   read.
 - **Encryption**, with AEAD per block, so contents are private as well as

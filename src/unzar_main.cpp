@@ -65,6 +65,10 @@ archives created with zar --head-index.
       --verify=PUBFILE   require a valid signature by this public key (from
                          zar --keygen); may be repeated, for several. Block
                          hashes are checked whenever an archive has them.
+      --require-full     refuse a thin archive: a copy without directories
+                         that its publisher lets copies leave out. Without
+                         this, unzar notes it and reads what's there, even
+                         with --verify.
   -h, --human-readable   show sizes as 512, 1.0K, 31.4M, 2.0G, ...
   -v, --verbose          with --list, also show permissions and owner, and
                          the signature; print a summary at the end
@@ -97,9 +101,10 @@ struct Command {
     bool progress = false;
     bool human = false;
     std::vector<zar::PublicKey> verify;    // --verify: accepted signers
+    bool require_full = false;             // --require-full: refuse thin archives
 };
 
-enum LongOnly { kScan = 256, kDirs, kMaxSize, kHardLinks, kSparse, kVerify, kProgress, kHelp, kVersion };
+enum LongOnly { kScan = 256, kDirs, kMaxSize, kHardLinks, kSparse, kVerify, kRequireFull, kProgress, kHelp, kVersion };
 
 void print_help()
 {
@@ -123,6 +128,7 @@ std::optional<Command> parse(int argc, char** argv)
         {"hard-links", no_argument, nullptr, kHardLinks},
         {"sparse", required_argument, nullptr, kSparse},
         {"verify", required_argument, nullptr, kVerify},
+        {"require-full", no_argument, nullptr, kRequireFull},
         {"progress", no_argument, nullptr, kProgress},
         {"verbose", no_argument, nullptr, 'v'},
         {"human-readable", no_argument, nullptr, 'h'},
@@ -169,6 +175,7 @@ std::optional<Command> parse(int argc, char** argv)
                 throw UsageError("--sparse must be keep, auto, or never");
             break;
         case kVerify: cmd.verify.push_back(zar::read_public_key(optarg)); break;
+        case kRequireFull: cmd.require_full = true; break;
         case 'v': cmd.verbose = true; break;
         case kProgress: cmd.progress = true; break;
         case 'h': cmd.human = true; break;
@@ -363,6 +370,18 @@ void print_summary(std::string_view verb, const zar::ExtractStats& stats, std::u
     std::cerr << summary.str();
 }
 
+// A thin archive verifies, but doesn't have everything that was signed.
+void check_thin(const zar::ArchiveReader& reader, const Command& cmd)
+{
+    if (!reader.thin())
+        return;
+    if (cmd.require_full)
+        throw std::runtime_error(cmd.archive + ": a thin copy, which --require-full refuses");
+    const auto n = reader.thin()->dropped.size();
+    std::cerr << "unzar: note: this is a thin copy, without " << n << (n == 1 ? " directory" : " directories")
+              << " of the original" << (cmd.list && cmd.verbose ? "" : " (-lv lists what's missing)") << '\n';
+}
+
 int run(Command& cmd)
 {
     std::uint64_t warnings = 0;    // besides the extractor's, which it counts
@@ -374,8 +393,14 @@ int run(Command& cmd)
 
     auto reader = open_archive(cmd.archive, warn, cmd.options.size_limit);
     check_signer(reader, cmd);
+    check_thin(reader, cmd);
     if (cmd.list && cmd.verbose && reader.signature())
         print_signature(*reader.signature(), cmd);
+    if (cmd.list && cmd.verbose && reader.thin()) {
+        for (const auto& path : reader.thin()->dropped)
+            std::cout << "not in this thin copy: " << printable(path) << "/\n";
+        std::cout << '\n';
+    }
 
     std::vector<zar::Entry> chosen;
     std::set<std::string_view> matched;
@@ -384,7 +409,7 @@ int run(Command& cmd)
             chosen.push_back(entry);
     for (const auto& s : cmd.selections)
         if (!matched.contains(s))
-            warn(s + ": not found in archive");
+            warn(s + (reader.thin() && reader.thin()->drops(s) ? ": not in this thin copy" : ": not found in archive"));
 
     const auto groups = zar::group_by_directory(chosen);
     Listing listing(cmd.verbose, cmd.human);

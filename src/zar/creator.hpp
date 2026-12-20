@@ -52,6 +52,16 @@ struct CreateOptions {
     std::optional<std::int64_t> sign_time;
     std::optional<std::string> sign_name;
 
+    // Directories that thin copies of the archive may leave out (§5.7), by
+    // name, at any depth: patterns as in the shell ("arch_*"). One inside
+    // another doesn't count. Each is marked DROPPABLE, and the archive is laid
+    // out so that what only one of them uses is in one piece. Implies
+    // head_index. Not with solid_limit.
+    std::vector<std::string> slices;
+
+    // The modification time to store for everything, instead of its own.
+    std::optional<std::int64_t> mtime;
+
     // Store each file of at most this many bytes as a single block, whatever
     // the chunk size.
     std::optional<std::uint64_t> contiguous_limit;
@@ -104,6 +114,7 @@ struct CreateStats {
     std::uint64_t hole_bytes = 0;            // holes in sparse files, stored as such
     std::uint64_t copied_entries = 0;        // rezar: entries kept from the source archive
     std::uint64_t copied_bytes = 0;          // and the payload bytes of their blocks
+    std::size_t slices = 0;                  // directories marked for options.slices
     std::size_t signed_by = 0;               // keys that signed it
     std::uint64_t warnings = 0;
     bool solid = false;         // the solid form was kept
