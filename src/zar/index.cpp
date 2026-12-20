@@ -136,6 +136,9 @@ Entry decode_entry(std::uint8_t type, std::uint8_t flags, ByteView body)
             break;
         case Tag::DictHash: entry.dict_hash = as_digest(value, entry.unknown_hashes); break;
         case Tag::SubindexHash: entry.subindex_hash = as_digest(value, entry.unknown_hashes); break;
+        case Tag::Droppable:    // anything but exactly this allows nothing
+            entry.droppable = entry.type == EntryType::Dir && value.size() == 1 && value[0] == 1;
+            break;
         case Tag::Mode: entry.mode = as_fixed<std::uint16_t>(value); break;
         case Tag::Uid: entry.uid = as_unsigned(value); break;
         case Tag::Gid: entry.gid = as_unsigned(value); break;
@@ -195,6 +198,8 @@ void encode_entry(Bytes& out, const Entry& entry)
         write_digests(field, Tag::DictHash, std::span(&*entry.dict_hash, 1));
     if (entry.subindex_hash)
         write_digests(field, Tag::SubindexHash, std::span(&*entry.subindex_hash, 1));
+    if (entry.droppable)
+        field.fixed(Tag::Droppable, std::uint8_t{1});
     if (entry.mode)
         field.fixed(Tag::Mode, *entry.mode);
     if (entry.uid)
