@@ -102,6 +102,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 #ifdef ZAR_FUZZ_STANDALONE
 
 #include "zar/creator.hpp"
+#include "zar/thinner.hpp"
 
 #include <csignal>
 #include <cstdlib>
@@ -179,6 +180,17 @@ std::vector<Bytes> make_seeds()
     add(signed_archive);
     signed_archive.head_index = false;
     add(signed_archive);
+    write(dir / "src/arch_A/code", noise);
+    write(dir / "src/arch_B/code", words);
+    signed_archive.slices = {"arch_*"};
+    add(signed_archive);
+    {
+        const auto source = zar::ArchiveReader::open(dir / "seed.zar");
+        auto out = zar::Output::create_file(dir / "thin.zar", true);
+        zar::write_thin(out, source, std::vector<std::string>{"src/arch_A"});
+        out.commit();
+        seeds.push_back(read(dir / "thin.zar"));
+    }
     zar::CreateOptions solid;
     solid.solid_limit = 1 << 20;
     solid.dict_over_solid = 0;

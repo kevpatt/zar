@@ -8,7 +8,9 @@
 #include "zar/archive_reader.hpp"
 #include "zar/creator.hpp"
 #include "zar/editor.hpp"
+#include "zar/thinner.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <getopt.h>
 #include <iostream>
@@ -31,6 +33,8 @@ constexpr std::string_view kDescription =
     "recompressed, and the space of what's deleted is reclaimed.";
 
 constexpr std::string_view kUsage = R"(usage: rezar [options] -o OUTPUT ARCHIVE
+       rezar --thin=NAME[,NAME...] [--verify=PUBFILE] -o OUTPUT ARCHIVE
+       rezar --merge-thin [--verify=PUBFILE] -o OUTPUT ARCHIVE...
 
   -o, --output=FILE      the new archive (required; never ARCHIVE itself)
   -y, --yes              overwrite OUTPUT if it exists
@@ -70,6 +74,22 @@ constexpr std::string_view kUsage = R"(usage: rezar [options] -o OUTPUT ARCHIVE
       --help             show this help
       --version          show version information
 
+Thin copies leave out directories that a signed archive's publisher lets them
+(zar --slices), such as builds for other machines, and keep its signature:
+      --thin=NAME[,NAME...]
+                         of the directories that may be left out and share
+                         a parent, keep the first NAME there is, and drop the
+                         others. Repeat it to keep more than one.
+      --thin-allow-empty let --thin drop all of them where no NAME matches,
+                         which is an error otherwise
+      --thin-drop=PATH   drop this directory; may be repeated
+      --plan             with --thin or --thin-drop: instead of writing a
+                         copy, print the parts of ARCHIVE's file it needs
+                         after its head, as "POSITION LENGTH" lines. ARCHIVE
+                         may be just the head (see rezar(1)).
+      --merge-thin       combine thin copies of one archive: OUTPUT lacks
+                         only what they all do
+
 Hashes and signatures. The new archive keeps ARCHIVE's hashes (and hashes
 what's added, too), but not its signature, since its root is new:
 )";
@@ -108,6 +128,11 @@ enum LongOnly {
     kDedup,
     kHeadIndex,
     kVerify,
+    kThin,
+    kThinAllowEmpty,
+    kThinDrop,
+    kPlan,
+    kMergeThin,
     kHelp,
     kVersion,
 };
@@ -115,6 +140,10 @@ enum LongOnly {
 struct Command {
     zar::CreateOptions options;
     std::string archive;
+    std::vector<std::string> more_archives;    // --merge-thin
+    zar::ThinChoice thin;
+    bool plan = false;
+    bool merge_thin = false;
     std::string output;
     fs::path directory = ".";
     bool overwrite = false;
@@ -128,7 +157,25 @@ struct Command {
     zar::EditLists lists;
     // (which list, file), read once the options are all known
     std::vector<std::pair<std::vector<std::string> zar::EditLists::*, std::string>> list_files;
+
+    bool thinning() const { return !thin.keep.empty() || !thin.drop.empty(); }
 };
+
+// --thin's comma-separated names.
+std::vector<std::string> parse_names_list(std::string_view text)
+{
+    std::vector<std::string> names;
+    for (;;) {
+        const auto comma = text.find(',');
+        const auto name = text.substr(0, comma);
+        if (name.empty() || name.find('/') != std::string_view::npos)
+            throw UsageError("--thin takes directories' names, separated by commas, not paths");
+        names.emplace_back(name);
+        if (comma == std::string_view::npos)
+            return names;
+        text.remove_prefix(comma + 1);
+    }
+}
 
 void print_help()
 {
@@ -157,6 +204,11 @@ std::optional<Command> parse(int argc, char** argv)
         {"dedup", required_argument, nullptr, kDedup},
         {"head-index", optional_argument, nullptr, kHeadIndex},
         {"verify", required_argument, nullptr, kVerify},
+        {"thin", required_argument, nullptr, kThin},
+        {"thin-allow-empty", no_argument, nullptr, kThinAllowEmpty},
+        {"thin-drop", required_argument, nullptr, kThinDrop},
+        {"plan", no_argument, nullptr, kPlan},
+        {"merge-thin", no_argument, nullptr, kMergeThin},
         {"verbose", no_argument, nullptr, 'v'},
         {"progress", no_argument, nullptr, kProgress},
         {"help", no_argument, nullptr, kHelp},
@@ -166,9 +218,14 @@ std::optional<Command> parse(int argc, char** argv)
     Command cmd;
     auto& lists = cmd.lists;
     int c;
+    bool editing = false;    // given an option that only makes sense for an edit
     while ((c = ::getopt_long(argc, argv, "o:yC:0nvl:j::", kOptions.data(), nullptr)) != -1) {
-        if (zar::cli::parse_create_option(c, optarg, cmd.options))
+        if (zar::cli::parse_create_option(c, optarg, cmd.options)) {
+            editing = true;
             continue;
+        }
+        constexpr int kForThinToo[] = {'o', 'y', 'v', kVerify, kThin, kThinAllowEmpty, kThinDrop, kPlan, kMergeThin};
+        editing = editing || std::ranges::find(kForThinToo, c) == std::end(kForThinToo);
         const std::string_view arg = optarg ? optarg : "";
         switch (c) {
         case 'o': cmd.output = arg; break;
@@ -203,6 +260,11 @@ std::optional<Command> parse(int argc, char** argv)
             else
                 throw UsageError("--head-index must be on or off");
             break;
+        case kThin: cmd.thin.keep.push_back(parse_names_list(arg)); break;
+        case kThinAllowEmpty: cmd.thin.allow_empty = true; break;
+        case kThinDrop: cmd.thin.drop.emplace_back(arg); break;
+        case kPlan: cmd.plan = true; break;
+        case kMergeThin: cmd.merge_thin = true; break;
         case 'v': cmd.verbose = true; break;
         case kProgress: cmd.progress = true; break;
         case kHelp:
@@ -220,11 +282,24 @@ std::optional<Command> parse(int argc, char** argv)
     if (optind >= argc)
         throw UsageError("no archive given");
     cmd.archive = argv[optind++];
-    if (optind < argc)
+    if (cmd.thinning() && cmd.merge_thin)
+        throw UsageError("make a thin copy or merge some, one at a time");
+    if ((cmd.thinning() || cmd.merge_thin) && editing)
+        throw UsageError("a thin copy is what was signed, without what may be left out; nothing else in it can "
+                         "change, so other options don't go with --thin, --thin-drop, or --merge-thin");
+    if (cmd.plan && !cmd.thinning())
+        throw UsageError("--plan goes with --thin or --thin-drop");
+    if (cmd.thin.allow_empty && cmd.thin.keep.empty())
+        throw UsageError("--thin-allow-empty goes with --thin");
+    if (cmd.plan && !cmd.output.empty())
+        throw UsageError("--plan writes nothing, so it takes no -o");
+    if (cmd.merge_thin)
+        cmd.more_archives.assign(argv + optind, argv + argc);
+    else if (optind < argc)
         throw UsageError("one ARCHIVE at a time; paths go in lists, or after --add and the like");
     if (cmd.archive == "-")
         throw UsageError("the archive must be a file; rezar reads it at random");
-    if (cmd.output.empty() && !cmd.dry_run)
+    if (cmd.output.empty() && !cmd.dry_run && !cmd.plan)
         throw UsageError("-o is needed, to name the new archive");
     if (cmd.output == "-")
         throw UsageError("the new archive must be a file");
@@ -278,20 +353,76 @@ void print_plan(const zar::EditPlan& plan)
               << " paths to add\n";
 }
 
+void check_signer(const zar::ArchiveReader& source, const std::string& name, const Command& cmd)
+{
+    if (cmd.verify.empty())
+        return;
+    if (!source.signature())
+        throw std::runtime_error(name + ": not signed, so it can't be verified");
+    if (!source.signed_by(cmd.verify))
+        throw std::runtime_error(name + ": not signed by any key given to --verify");
+}
+
+// --thin, --thin-drop, and --merge-thin.
+int run_thin(const Command& cmd)
+{
+    std::vector<std::string> names{cmd.archive};
+    names.insert(names.end(), cmd.more_archives.begin(), cmd.more_archives.end());
+    std::vector<zar::ArchiveReader> sources;
+    for (const auto& name : names) {
+        sources.push_back(zar::ArchiveReader::open(name, print_warning));
+        check_signer(sources.back(), name, cmd);
+        if (!cmd.output.empty() && same_file(name, cmd.output))
+            throw std::runtime_error(cmd.output + ": that's an archive being read; write the new one elsewhere");
+    }
+
+    std::vector<std::string> dropped;
+    if (!cmd.merge_thin) {
+        dropped = zar::choose_dropped(sources.front(), cmd.thin);
+        if (cmd.plan) {
+            for (const auto& range : zar::plan_thin(sources.front(), dropped))
+                std::cout << range.position << ' ' << range.length << '\n';
+            return 0;
+        }
+    }
+
+    auto out = zar::Output::create_file(cmd.output, cmd.overwrite);
+    zar::ThinStats stats;
+    if (cmd.merge_thin) {
+        std::vector<const zar::ArchiveReader*> all;
+        for (const auto& source : sources)
+            all.push_back(&source);
+        stats = zar::merge_thin(out, all);
+    } else {
+        stats = zar::write_thin(out, sources.front(), dropped);
+    }
+    out.commit();
+    if (stats.dropped.empty())
+        std::cerr << "rezar: note: nothing is left out, so this is a full archive\n";
+    if (cmd.verbose) {
+        for (const auto& path : stats.dropped)
+            std::cerr << "left out " << printable(path) << "/\n";
+        std::cerr << "copied " << stats.blocks << " blocks (" << zar::cli::human_size(stats.copied_bytes)
+                  << ") as they were, signature kept: " << zar::cli::human_size(stats.archive_bytes) << '\n';
+    }
+    return 0;
+}
+
 int run(Command& cmd)
 {
+    if (cmd.thinning() || cmd.merge_thin)
+        return run_thin(cmd);
+
     for (const auto& [list, file] : cmd.list_files) {
         auto items = read_list(file, cmd.null_separated);
         (cmd.lists.*list).insert((cmd.lists.*list).end(), items.begin(), items.end());
     }
 
     auto source = zar::ArchiveReader::open(cmd.archive, print_warning);
-    if (!cmd.verify.empty()) {
-        if (!source.signature())
-            throw std::runtime_error(cmd.archive + ": not signed, so it can't be verified");
-        if (!source.signed_by(cmd.verify))
-            throw std::runtime_error(cmd.archive + ": not signed by any key given to --verify");
-    }
+    check_signer(source, cmd.archive, cmd);
+    if (source.thin())
+        std::cerr << "rezar: note: " << printable(cmd.archive)
+                  << " is a thin copy; the new archive won't have what it lacks either\n";
     const auto plan = zar::plan_edit(source.entries(), cmd.lists);
     if (cmd.dry_run) {
         print_plan(plan);

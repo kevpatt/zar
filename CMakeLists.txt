@@ -86,6 +86,7 @@ add_library(libzar STATIC
     src/zar/signature.cpp
     src/zar/signing.cpp
     src/zar/thin.cpp
+    src/zar/thinner.cpp
     src/zar/thread_pool.cpp)
 set_target_properties(libzar PROPERTIES OUTPUT_NAME zar)
 
@@ -215,7 +216,8 @@ if(ZAR_BUILD_TESTS)
         tests/rezar_tests.cpp
         tests/crypto_tests.cpp
         tests/signing_tests.cpp
-        tests/thin_tests.cpp)
+        tests/thin_tests.cpp
+        tests/thinner_tests.cpp)
     target_link_libraries(zar_tests PRIVATE libzar zar_warnings)
     add_test(NAME zar_tests COMMAND zar_tests)
     add_test(NAME cli_test

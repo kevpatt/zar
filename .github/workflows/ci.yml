@@ -106,6 +106,9 @@ jobs:
           build/zar -o corpus/hashed.zar --chunk-size=4K --hash src
           build/zar -o corpus/signed.zar --chunk-size=4K --sign=fuzz.key --sequence=1 src
           build/zar -o corpus/signed-head.zar --chunk-size=4K --head-index --sign=fuzz.key src
+          mkdir src/arch_A src/arch_B && cp LICENSE.txt src/arch_A/ && cp README.md src/arch_B/
+          build/zar -o corpus/slices.zar --chunk-size=4K --slices='arch_*' --sign=fuzz.key src
+          build/rezar -o corpus/thin.zar --thin=arch_A corpus/slices.zar
       - run: build/zar_fuzz -max_total_time=120 -timeout=30 -artifact_prefix=crash- corpus
       - if: failure()
         uses: actions/upload-artifact@v4

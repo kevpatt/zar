@@ -58,6 +58,12 @@ void write_trailer(Output& out, std::uint64_t base, std::uint64_t header, std::i
 
 } // namespace
 
+void write_trailer(Output& out, std::uint64_t base, std::uint64_t header, std::int64_t root, std::uint8_t align_log2)
+{
+    const auto alignment = std::uint64_t{1} << align_log2;
+    write_trailer(out, base, header, root, alignment, alignment);
+}
+
 void write_solid_archive(Output& out, Output& frame, std::uint32_t frame_crc, std::uint8_t end_align_log2)
 {
     const auto start = out.position();
@@ -145,6 +151,27 @@ Bytes ArchiveWriter::read_payload(std::int64_t offset, std::size_t size)
     const auto position = static_cast<std::int64_t>(origin_) + offset + static_cast<std::int64_t>(kHeaderSize);
     sink().read_at(static_cast<std::uint64_t>(position), payload);
     return payload;
+}
+
+std::map<std::int64_t, std::int64_t> ArchiveWriter::arrange(std::span<const std::int64_t> offsets)
+{
+    if (!spool_)
+        throw std::logic_error("arrange() needs a head index");
+    auto from = std::move(*spool_);
+    spool_.reset();
+    spool_.emplace(out_.make_spool());
+    std::map<std::int64_t, std::int64_t> moved;
+    for (const auto offset : offsets) {
+        HeaderBytes bytes;
+        from.read_at(static_cast<std::uint64_t>(offset), bytes);
+        const auto block = BlockHeader::decode(bytes, offset);
+        Bytes payload(static_cast<std::size_t>(block.payload_size));
+        from.read_at(static_cast<std::uint64_t>(offset) + kHeaderSize, payload);
+        if (!crc_matches(block.payload_crc, crc32c(payload)))
+            throw std::runtime_error("a temporary file was damaged while the archive was being made");
+        moved.emplace(offset, write_block(block.type, payload));
+    }
+    return moved;
 }
 
 void ArchiveWriter::finish(BlockType index_type, ByteView index, const SignRoot& sign)
