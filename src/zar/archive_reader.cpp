@@ -454,23 +454,26 @@ Bytes ArchiveReader::index_payload(std::int64_t offset, const std::optional<Dige
 }
 
 // The root (§5): an index, or a SIGNATURE block naming one. Solid archives
-// are handled before this.
+// are handled before this. Nothing is kept unless all of it is good: above
+// all, a signature must never outlive a failure of the index it names, or it
+// would seem to cover the one read instead (§5.2).
 void ArchiveReader::load_root(std::int64_t offset)
 {
     std::int64_t index = offset;
     std::optional<Digest> hash;
+    std::optional<SignatureBlock> signature;
     if (const auto block = block_header(offset); block.type == BlockType::Signature) {
-        auto signature = decode_signature(payload(block));
-        index = signature.statement.root;
-        hash = signature.statement.root_hash;
-        signature_ = std::move(signature);
+        signature = decode_signature(payload(block));
+        index = signature->statement.root;
+        hash = signature->statement.root_hash;
     }
     std::vector<Entry> entries;
     std::set<std::int64_t> seen;
     load_index(index, nullptr, 0, seen, entries, hash);
-    if (signature_)
+    if (signature)
         check_complete(entries);
     entries_ = last_wins(std::move(entries));
+    signature_ = std::move(signature);
 }
 
 // A signed archive must hash everything it refers to (§5.6), or the

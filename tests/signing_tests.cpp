@@ -267,6 +267,49 @@ TEST(signatures_catch_a_changed_statement_or_root)
     CHECK(mentions(warnings, "big.bin") && mentions(warnings, "fails its hash"));
 }
 
+// A signature says nothing about the index a reader falls back to when the
+// signed one is damaged: here, a forger's, which the trailer points at.
+TEST(a_signature_does_not_cover_the_fallback_index)
+{
+    TempDir tmp;
+    const auto archive = tmp.path() / "forged.zar";
+    const PublicKey key[] = {test_key(1).public_key()};
+
+    auto out = Output::create_file(archive, true);
+    ArchiveWriter writer(out, kAlignLog2Default);
+    const auto index_of = [&](std::string_view content) {
+        Entry entry;
+        entry.path = "f";
+        entry.size = content.size();
+        entry.chunks = {writer.write_block(BlockType::DataRaw, text(content))};
+        entry.chunk_hashes = {block_hash(BlockType::DataRaw, text(content))};
+        Bytes index;
+        encode_entry(index, entry);
+        return index;
+    };
+    const auto genuine = index_of("genuine");
+    const auto forged = index_of("forged!");
+    auto damaged = genuine;
+    damaged.back() ^= 1;
+
+    // What the publisher signed, with its index damaged...
+    SignedRoot statement;
+    statement.root_hash = block_hash(BlockType::IndexRaw, genuine);
+    statement.root = writer.write_block(BlockType::IndexRaw, damaged);
+    const SecretKey keys[] = {test_key(1)};
+    const auto signature = writer.write_block(BlockType::Signature, encode_signature(statement, keys));
+    writer.finish(BlockType::IndexRaw, forged);    // ...and the forger's, unsigned
+    ArchiveHeader header;
+    header.index_offset = signature;
+    out.write_at(0, header.encode());
+    out.commit();
+
+    const auto reader = ArchiveReader::open(archive);
+    CHECK(reader.entries().size() == 1);    // readable, through the trailer
+    CHECK(!reader.signature());
+    CHECK(!reader.signed_by(key));
+}
+
 TEST(signed_archives_must_hash_everything)
 {
     TempDir tmp;
