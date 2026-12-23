@@ -43,7 +43,8 @@ jobs:
       - run: ctest --test-dir build --output-on-failure
       # zar --read-devices on a real disk, directly and through a symlink:
       # a loop device on Linux, and a disk image attached without mounting
-      # it on macOS (both its block and its raw device).
+      # it on macOS (both its block and its raw device). Then rezar adds a
+      # changed copy, which deep deduplication stores in a few blocks.
       - name: Archive a disk device
         run: |
           head -c 3000000 /dev/urandom > disk.img && truncate -s 16M disk.img
@@ -59,7 +60,20 @@ jobs:
             rm -rf out && build/unzar -C out d.zar
             cmp "out/$(basename "$d")" disk.img
           done
-          if [ "$RUNNER_OS" = Linux ]; then sudo losetup -d "$dev"; else hdiutil detach "$dev"; fi
+          head -c 3000000 disk.img > disk2.img && head -c 8192 /dev/urandom >> disk2.img && truncate -s 16M disk2.img
+          if [ "$RUNNER_OS" = Linux ]; then
+            dev2=$(sudo losetup --find --show disk2.img)
+          else
+            dev2=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount disk2.img | awk '{print $1; exit}')
+          fi
+          ln -s "$dev2" disk2
+          $sudo build/rezar -y --read-devices --dedup=deep -C . --add=disk2 -o both.zar d.zar
+          rm -rf out && build/unzar -C out both.zar
+          cmp out/disk disk.img && cmp out/disk2 disk2.img
+          added=$(( $(wc -c < both.zar) - $(wc -c < d.zar) ))
+          echo "the changed copy took $added bytes"
+          [ "$added" -lt 1500000 ]    # one 1M chunk changed; all of it would be over 3M
+          if [ "$RUNNER_OS" = Linux ]; then sudo losetup -d "$dev" "$dev2"; else hdiutil detach "$dev"; hdiutil detach "$dev2"; fi
 
   sanitizers:
     name: Sanitizers (${{ matrix.name }})

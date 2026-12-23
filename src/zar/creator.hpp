@@ -69,7 +69,7 @@ struct CreateOptions {
     // Store a block device, or a disk's raw device, given as an input (or
     // through a symlink given as one) as a FILE holding the disk's contents.
     // Devices inside directories are still skipped.
-    bool read_devices = false;
+    bool read_devices = false;    // zar's inputs, and rezar's paths listed as files
 
     // Train a zstd dictionary of at most this many bytes on the files, and
     // compress them with it.

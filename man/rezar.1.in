@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-3-Clause
 .\" Copyright (C) 2026 Kevin H. Patterson
-.Dd December 19, 2026
+.Dd December 23, 2026
 .Dt REZAR 1
 .Os zar @PROJECT_VERSION@
 .Sh NAME
@@ -139,6 +139,24 @@ bytes, a power of two up to 1M; without
 .Ar n ,
 the CPU's cache-line size.
 The default is the archive's alignment.
+.It Fl \-read-devices
+Store a disk device listed as a file to add or replace, or a symbolic link to
+one, as a file holding the disk's contents, as
+.Nm zar Fl \-read-devices
+does.
+To add
+.Pa /dev/rdisk4
+as
+.Pa rdisk4 ,
+give
+.Fl C Pa /dev
+.Fl \-add Ns = Ns Pa rdisk4 .
+Devices inside directories added whole are still skipped, and so are devices
+that aren't disks.
+With
+.Fl \-dedup Ns = Ns Cm deep ,
+what the disk has in common with an image of it already in the archive is
+stored only once.
 .It Fl \-head-index Ns Op = Ns Cm on Ns | Ns Cm off
 Also write the index at the front of the archive, so that
 .Xr unzar 1
@@ -313,6 +331,10 @@ files that
 finds in the tree the archive was made from, whatever characters their
 names hold:
 .Dl $ (cd ~/src && find proj -name '*.o' -print0) | rezar -0 --delete-list=- -o clean.zar proj.zar
+.Pp
+Add a second image of a disk to an archive of the first, storing only what
+has changed:
+.Dl $ sudo rezar --read-devices --dedup=deep -C /dev --add=rdisk5 -o both.zar disk.zar
 .Pp
 Add a page-aligned head index to an archive, changing nothing else:
 .Dl $ rezar --align=4K --head-index -o aligned.zar proj.zar

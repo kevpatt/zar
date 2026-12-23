@@ -457,3 +457,54 @@ TEST(progress_adds_up_to_the_measured_total)
     CHECK(rebuilt == 300'000 + (3 << 20) + 8);
     CHECK(rebuilt_data == rebuilt);
 }
+
+// As in zar, a device is read only with read_devices, only when listed on
+// its own, and only if it's a disk. (Reading a real disk needs one: CI adds a
+// disk image, with deep deduplication against one already archived.)
+TEST(rezar_reads_devices_only_when_asked_and_only_disks)
+{
+    TempDir tmp;
+    const auto dir = tmp.path() / "src";
+    write_file(dir / "file", text("data"));
+    const auto archive = make_archive(tmp.path() / "a.zar", dir);
+    fs::create_directories(tmp.path() / "add/tree");
+    fs::create_symlink("/dev/zero", tmp.path() / "add/zero");
+    fs::create_symlink("/dev/null", tmp.path() / "add/tree/null");
+
+    const auto run = [&](const EditLists& lists, bool read_devices) {
+        CreateOptions options;
+        options.read_devices = read_devices;
+        std::vector<std::string> warnings;
+        options.on_warning = [&](std::string_view m) { warnings.emplace_back(m); };
+        const auto stats = rebuild(archive, tmp.path() / "b.zar", lists, tmp.path() / "add", options);
+        return std::pair{stats, warnings};
+    };
+    const auto one = [](const std::vector<std::string>& warnings, std::string_view text) {
+        return warnings.size() == 1 && warnings[0].find(text) != std::string::npos;
+    };
+
+    // Without the option, a symlink is a symlink, whatever it points at.
+    auto [plain, plain_warnings] = run({.add = {"zero"}}, false);
+    CHECK(plain.symlinks == 1 && plain_warnings.empty());
+    // With it, a symlink to a device stands for the device, which is skipped
+    // with a reason if it isn't a disk, instead of being read forever.
+    auto [zero, zero_warnings] = run({.add = {"zero"}}, true);
+    CHECK(zero.files == 0 && zero.symlinks == 0 && one(zero_warnings, "not a disk"));
+    // Within a directory added whole, it stays a symlink.
+    auto [tree, tree_warnings] = run({.add = {"tree/**"}}, true);
+    CHECK(tree.symlinks == 1 && tree_warnings.empty());
+    CHECK(ArchiveReader::open(tmp.path() / "b.zar").entries().size() == 3);    // file, tree, tree/null
+
+    // A device listed directly, through -C /dev, likewise; with a hint
+    // when the option is missing.
+    const auto direct = [&](bool read_devices) {
+        CreateOptions options;
+        options.read_devices = read_devices;
+        std::vector<std::string> warnings;
+        options.on_warning = [&](std::string_view m) { warnings.emplace_back(m); };
+        rebuild(archive, tmp.path() / "c.zar", {.add = {"null"}}, "/dev", options);
+        return warnings;
+    };
+    CHECK(one(direct(false), "--read-devices"));
+    CHECK(one(direct(true), "not a disk"));
+}

@@ -67,6 +67,10 @@ constexpr std::string_view kUsage = R"(usage: rezar [options] -o OUTPUT ARCHIVE
       --verify=PUBFILE   first check that ARCHIVE is signed by this public
                          key; may be repeated, for several. Hashes in
                          ARCHIVE are always checked as blocks are copied.
+      --read-devices     store a disk device listed as a file to add or
+                         replace (with -C /dev: --add=rdisk4), or a symlink
+                         to one, as a file holding the disk's contents;
+                         devices in directories are still skipped
   -v, --verbose          list paths as they are added, and print a summary
       --progress         show progress on the terminal: how much is done,
                          the compression ratio so far, the rate, and the
@@ -118,6 +122,7 @@ using zar::cli::UsageError;
 enum LongOnly {
     kAddList = 256,    // past every short option
     kProgress,
+    kReadDevices,
     kReplaceList,
     kAddReplaceList,
     kDeleteList,
@@ -211,6 +216,7 @@ std::optional<Command> parse(int argc, char** argv)
         {"merge-thin", no_argument, nullptr, kMergeThin},
         {"verbose", no_argument, nullptr, 'v'},
         {"progress", no_argument, nullptr, kProgress},
+        {"read-devices", no_argument, nullptr, kReadDevices},
         {"help", no_argument, nullptr, kHelp},
         {"version", no_argument, nullptr, kVersion},
     });
@@ -267,6 +273,7 @@ std::optional<Command> parse(int argc, char** argv)
         case kMergeThin: cmd.merge_thin = true; break;
         case 'v': cmd.verbose = true; break;
         case kProgress: cmd.progress = true; break;
+        case kReadDevices: cmd.options.read_devices = true; break;
         case kHelp:
             print_help();
             return std::nullopt;
@@ -453,11 +460,14 @@ int run(Command& cmd)
         for (const auto& entry : plan.keep)
             if (entry.type == zar::EntryType::File)
                 total += entry.size.value_or(0);
-        std::vector<fs::path> added;
+        // Only files listed on their own may be devices to read, as for zar.
+        std::vector<fs::path> files, trees;
         for (const auto& addition : plan.additions)
-            if (addition.kind != zar::Addition::Kind::Directory)
-                added.push_back(cmd.directory / addition.path);
-        total += zar::measure_inputs(added, false);
+            if (addition.kind == zar::Addition::Kind::File)
+                files.push_back(cmd.directory / addition.path);
+            else if (addition.kind == zar::Addition::Kind::Tree)
+                trees.push_back(cmd.directory / addition.path);
+        total += zar::measure_inputs(files, cmd.options.read_devices) + zar::measure_inputs(trees, false);
         options.on_stage = [&progress, total](std::string_view stage) { progress->stage(stage, total); };
         options.on_progress = [&progress](std::uint64_t bytes) { progress->add(bytes); };
         options.on_written = [&progress](std::uint64_t data, std::uint64_t stored) {

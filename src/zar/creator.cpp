@@ -376,13 +376,21 @@ void Creator::add_at(const Addition& addition, const fs::path& dir)
     struct stat st {};
     if (::lstat(path.c_str(), &st) != 0)
         throw std::runtime_error(path.string() + ": " + errno_text());
+    // A file listed on its own is an input, as for zar: with read_devices, a
+    // disk, or a symlink to one, is stored as a file of its contents.
+    const bool input = addition.kind == Addition::Kind::File;
+    if (input && options_.read_devices && S_ISLNK(st.st_mode)) {
+        struct stat target {};
+        if (::stat(path.c_str(), &target) == 0 && (S_ISBLK(target.st_mode) || S_ISCHR(target.st_mode)))
+            st = target;
+    }
     const bool directory = S_ISDIR(st.st_mode);
     if (addition.kind == Addition::Kind::File && directory)
         throw std::runtime_error(path.string() + ": is a directory; list it as " + addition.path +
                                  "/ (alone) or " + addition.path + "/** (with its contents)");
     if (addition.kind != Addition::Kind::File && !directory)
         throw std::runtime_error(path.string() + ": not a directory");
-    add(path, name, st, addition.kind == Addition::Kind::Tree);
+    add(path, name, st, addition.kind == Addition::Kind::Tree, input);
 }
 
 // Copies each block once, however many chunks share it: at a new offset,

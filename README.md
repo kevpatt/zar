@@ -21,7 +21,7 @@ project/
 $ unzar project.zar project/src/main.cpp
 ```
 
-> **Status:** development (0.9.0). All three tools work and are well
+> **Status:** development (0.9.1). All three tools work and are well
 > tested, but the [archive format](FORMAT.md) may still change before 1.0.
 
 ## Contents
@@ -276,6 +276,19 @@ A disk has no holes for zar to find, so `unzar --sparse=auto` is what makes
 the image sparse again. To write it back to a disk, use `dd` or similar.
 Add `--progress` to see how far along a big disk is.
 
+`rezar --read-devices` adds a disk to an archive in the same way, and with
+`--dedup=deep`, what it has in common with a disk already in the archive is
+stored once. So a second image of the same disk costs only what has changed:
+
+```sh
+sudo rezar --read-devices --dedup=deep --progress -C /dev --add=sdb \
+     -o usb-both.zar usb.zar                   # "sdb" again: --replace=sdb, or a new name
+```
+
+Keep the same `--chunk-size` as the first image (the default, 1M), so that
+the chunks line up. `rezar` writes a new archive, so it needs room for a
+full copy of the old one as well.
+
 ### Progress
 
 `--progress`, for `zar`, `unzar`, and `rezar`, keeps one line at the bottom
@@ -489,6 +502,8 @@ New chunks are deduplicated among themselves by default. `--dedup=deep`
 also reuses blocks already in the archive that hold the same data. Finding
 those means decompressing them, but only the ones whose uncompressed length
 matches a new chunk's, each once. `--dedup=off` turns deduplication off.
+`--read-devices` reads a disk listed on its own, as `zar --read-devices`
+does; see [Disks](#disks).
 
 The options for new files are those of `zar`: `-l`, `-j`, `--chunk-size`,
 `--owner`, `--nsec`, `--all-times`, `--mtime`, `--names`, `--compress-all`,
